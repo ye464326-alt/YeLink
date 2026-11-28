@@ -23,21 +23,21 @@
 
 <table>
   <tr>
-    <td width="50%" align="center">
+    <td width="50%" align="center" valign="top">
       <img src="docs/images/01_home_light.png" alt="主页（浅色）" /><br />
       <sub>主页 · 链路状态与开机模式（浅色）</sub>
     </td>
-    <td width="50%" align="center">
+    <td width="50%" align="center" valign="top">
       <img src="docs/images/04_home_dark.png" alt="主页（深色）" /><br />
       <sub>主页 · 深色模式与 Win11 原生深色标题栏</sub>
     </td>
   </tr>
   <tr>
-    <td width="50%" align="center">
+    <td width="50%" align="center" valign="top">
       <img src="docs/images/02_proxy_light.png" alt="代理修护" /><br />
-      <sub>代理修护 · 宽带代理同步、中文迁移、乱码清理与诊断卡</sub>
+      <sub>代理修护 · 代理同步、宽带迁移与脱敏诊断卡</sub>
     </td>
-    <td width="50%" align="center">
+    <td width="50%" align="center" valign="top">
       <img src="docs/images/03_settings_light.png" alt="设置" /><br />
       <sub>设置 · 系统凭据托管、自动重连与死代理自愈</sub>
     </td>
