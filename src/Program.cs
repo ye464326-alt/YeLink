@@ -146,6 +146,44 @@ namespace YeLink
                     return 31;
                 }
 
+                // 3c. VPN vs PPPoE phonebook classification regression test (MEDIA=rastapi must NOT mark VPN as PPPoE)
+                string mixedPbk =
+                    "[WorkVPN]\r\nType=2\r\nVpnStrategy=7\r\nMEDIA=rastapi\r\nPort=VPN2-0\r\nDevice=WAN Miniport (IKEv2)\r\n\r\n" +
+                    "[宽带连接]\r\nType=5\r\nVpnStrategy=0\r\nMEDIA=rastapi\r\nPort=PPPoE5-0\r\nDevice=WAN Miniport (PPPOE)\r\n";
+                var parsedEntries = RasEngine.ParsePhonebookText(mixedPbk, "mock.pbk", false);
+                var vpnEntry = parsedEntries.Find(e => e.Name == "WorkVPN");
+                var pppEntry = parsedEntries.Find(e => e.Name == "宽带连接");
+                if (vpnEntry == null || vpnEntry.IsPppoe || pppEntry == null || !pppEntry.IsPppoe)
+                {
+                    Console.Error.WriteLine("FAIL: VPN vs PPPoE classification regression test");
+                    return 32;
+                }
+
+                // 3d. Default config must prefer direct broadband + dead-proxy auto-rescue
+                var defCfg = YeLinkConfig.CreateDefault();
+                if (defCfg.ProxySyncEnabled || !defCfg.AutoRescueDeadProxy)
+                {
+                    Console.Error.WriteLine("FAIL: Default config must be direct-first with AutoRescueDeadProxy=true");
+                    return 33;
+                }
+
+                // 3e. Dead-proxy port liveness check must reject closed port
+                if (ProxyRepairService.IsProxyServerAlive("127.0.0.1:1"))
+                {
+                    Console.Error.WriteLine("FAIL: Closed port should not be reported alive");
+                    return 34;
+                }
+
+                // 3f. Old v1.4 config migration test (must upgrade to direct-first + dead-proxy rescue)
+                string legacyCfgPath = Path.Combine(tmp, "legacy_config.json");
+                File.WriteAllText(legacyCfgPath, "{\"connectionName\":\"Broadband\",\"proxySyncEnabled\":true,\"autoRescueDeadProxy\":false}", new UTF8Encoding(false));
+                var migratedCfg = ConfigStore.Load(legacyCfgPath);
+                if (migratedCfg.ProxySyncEnabled || !migratedCfg.AutoRescueDeadProxy || migratedCfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
+                {
+                    Console.Error.WriteLine("FAIL: Legacy config migration test");
+                    return 35;
+                }
+
                 // 4. Snapshot non-destructive build test
                 using (var daemon = new DaemonCoordinator())
                 {
@@ -166,7 +204,7 @@ namespace YeLink
                     return 5;
                 }
 
-                Console.WriteLine("SELFTEST PASS: DPAPI + Mojibake + PhonebookClone + Snapshot + UIAssets");
+                Console.WriteLine("SELFTEST PASS: DPAPI + Mojibake + PhonebookClone + VpnFilter + DirectDefault + DeadProxyGuard + Snapshot + UIAssets");
                 return 0;
             }
             catch (Exception ex)

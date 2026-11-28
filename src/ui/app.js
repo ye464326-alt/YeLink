@@ -90,12 +90,16 @@
     const s = snapshot;
     const cfg = s.config || {};
     applyTheme(cfg.theme);
-    $("brand-version").textContent = "v" + (s.version || "1.4");
+    $("brand-version").textContent = "v" + (s.version || "1.5");
 
+    const proxySyncOn = !!cfg.proxySyncEnabled;
     const deadProxy = s.proxyDiag.systemProxyEnabled && !s.proxyDiag.proxyPortListening;
-    const hasProxyIssue = deadProxy || !s.proxyDiag.isSynced ||
+    const directResidual = !proxySyncOn && !!s.proxyDiag.pppoeProxyEnabled;
+    const hasProxyIssue = deadProxy || directResidual || (proxySyncOn && (
+      !s.proxyDiag.isSynced ||
       (s.proxyDiag.mojibakeEntries && s.proxyDiag.mojibakeEntries.length > 0) ||
-      (s.chineseEntries && s.chineseEntries.includes(cfg.connectionName));
+      (s.chineseEntries && s.chineseEntries.includes(cfg.connectionName))
+    ));
     $("dot-tab-proxy").className = "seg-dot " + (deadProxy ? "error" : hasProxyIssue ? "warn" : "");
 
     renderHome(s);
@@ -107,14 +111,20 @@
     const cfg = s.config;
     const ras = s.rasStatus;
     const px = s.proxyDiag;
+    const proxySyncOn = !!cfg.proxySyncEnabled;
     const deadProxy = px.systemProxyEnabled && !px.proxyPortListening;
+    const directResidual = !proxySyncOn && !!px.pppoeProxyEnabled;
 
     // Auto-hiding 3-step onboarding bar
-    const step1Done = !!cfg.connectionName && !(s.chineseEntries && s.chineseEntries.includes(cfg.connectionName));
+    const hasPppoeEntry = (s.phonebookEntries || []).some((e) => e.isPppoe !== false && e.name === cfg.connectionName);
+    const step1Done = proxySyncOn
+      ? (!!cfg.connectionName && !(s.chineseEntries && s.chineseEntries.includes(cfg.connectionName)))
+      : (!!cfg.connectionName && hasPppoeEntry);
     const step2Done = !!s.hasCredential;
     const step3Done = !!s.autostartInstalled;
     const showOnboard = !(step1Done && step2Done && step3Done);
     $("onboard-bar").style.display = showOnboard ? "flex" : "none";
+    $("step-1").textContent = proxySyncOn ? "1 英文宽带" : "1 宽带连接";
     $("step-1").className = "step-chip" + (step1Done ? " done" : "");
     $("step-2").className = "step-chip" + (step2Done ? " done" : "");
     $("step-3").className = "step-chip" + (step3Done ? " done" : "");
@@ -128,10 +138,23 @@
     const masterBtn = $("btn-master-dial");
 
     if (ras.connected) {
-      pill.className = "status-chip" + (deadProxy ? " error" : (!px.isSynced ? " warn" : ""));
-      $("home-status-badge").textContent = deadProxy ? "宽带在线 · 代理端口已死" : (px.isSynced ? "链路直通中" : "宽带在线 · 代理待同步");
+      const warnState = proxySyncOn ? !px.isSynced : directResidual;
+      pill.className = "status-chip" + (deadProxy ? " error" : (warnState ? " warn" : ""));
+      if (deadProxy) {
+        $("home-status-badge").textContent = "宽带在线 · 死代理阻断";
+      } else if (!proxySyncOn) {
+        $("home-status-badge").textContent = directResidual ? "宽带在线 · 残留旧代理" : "本地直连中";
+      } else {
+        $("home-status-badge").textContent = px.isSynced ? "代理链路直通中" : "宽带在线 · 代理待同步";
+      }
       $("home-headline").textContent = "已连接 " + (cfg.connectionName || "Broadband");
-      $("home-subline").textContent = (ras.ipv4 || "IPv4 就绪") + "  ·  " + (px.systemProxyEnabled ? ("代理 " + px.systemProxyServer) : "直连模式");
+      $("home-subline").textContent = (ras.ipv4 || "IPv4 就绪") + "  ·  " + (
+        deadProxy
+          ? ("检测到失效代理 " + px.systemProxyServer)
+          : (proxySyncOn
+            ? (px.systemProxyEnabled ? ("代理 " + px.systemProxyServer) : "代理同步（当前直连）")
+            : "本地宽带直连")
+      );
       masterBtn.className = "master-pill connected";
       $("master-btn-text").textContent = "断开宽带";
       masterBtn.dataset.mode = "disconnect";
@@ -155,13 +178,25 @@
     $("node-pppoe-val").textContent = cfg.connectionName || "未设置";
     $("node-pppoe-sub").textContent = ras.connected ? (ras.ipv4 || "已连接") : ras.stateText;
 
-    const proxyOk = !deadProxy && px.isSynced && (!px.mojibakeEntries || px.mojibakeEntries.length === 0);
-    $("led-proxy").className = "node-led " + (deadProxy ? "error" : proxyOk ? "ok" : "warn");
-    $("node-proxy-val").textContent = px.systemProxyEnabled ? (px.systemProxyServer || "PAC") : "直连";
-    $("node-proxy-sub").textContent = deadProxy ? "端口未监听" : (px.isSynced ? "已同步" : "未同步到宽带");
+    let thirdOk = false;
+    if (deadProxy) {
+      $("led-proxy").className = "node-led error";
+      $("node-proxy-val").textContent = px.systemProxyServer || "失效代理";
+      $("node-proxy-sub").textContent = "端口未监听";
+    } else if (!proxySyncOn) {
+      thirdOk = !directResidual;
+      $("led-proxy").className = "node-led " + (!ras.connected ? "" : (thirdOk ? "ok" : "warn"));
+      $("node-proxy-val").textContent = thirdOk ? "本地直连" : "残留代理";
+      $("node-proxy-sub").textContent = thirdOk ? (ras.connected ? "不走代理 · 直接上网" : "待拨号后直连") : "点击恢复直连";
+    } else {
+      thirdOk = px.isSynced && (!px.mojibakeEntries || px.mojibakeEntries.length === 0);
+      $("led-proxy").className = "node-led " + (!ras.connected ? "" : (thirdOk ? "ok" : "warn"));
+      $("node-proxy-val").textContent = px.systemProxyEnabled ? (px.systemProxyServer || "PAC") : "直连";
+      $("node-proxy-sub").textContent = px.isSynced ? "已同步" : "未同步到宽带";
+    }
 
     $("span-1").className = "cable-span " + (upPhys && ras.connected ? "ok" : upPhys ? "warn" : "error");
-    $("span-2").className = "cable-span " + (!ras.connected ? "error" : deadProxy ? "error" : proxyOk ? "ok" : "warn");
+    $("span-2").className = "cable-span " + (!ras.connected ? "error" : deadProxy ? "error" : thirdOk ? "ok" : "warn");
 
     // Left Card: Boot mode
     const isDaemon = cfg.bootMode === "daemon";
@@ -189,21 +224,37 @@
       credBtn.dataset.action = "gotoSettings";
     }
 
-    // Right Card: Proxy Health Verdict
+    // Right Card: Network Route & Health Verdict
     const hPill = $("home-health-pill");
     const fixBtn = $("btn-home-fix");
     if (deadProxy) {
       hPill.className = "pill-tag error";
       hPill.textContent = "死代理警报";
-      $("home-verdict-title").textContent = "代理端口未监听，可能无法上网";
-      $("home-verdict-desc").textContent = "系统代理指向 " + px.systemProxyServer + " 但客户端未运行。";
+      $("home-verdict-title").textContent = "代理端口未监听，可能导致无法上网";
+      $("home-verdict-desc").textContent = "系统代理指向 " + px.systemProxyServer + " 但代理客户端未运行。";
       fixBtn.textContent = "一键恢复直连";
       fixBtn.dataset.action = "rescueDeadProxy";
+    } else if (!proxySyncOn) {
+      if (directResidual) {
+        hPill.className = "pill-tag warn";
+        hPill.textContent = "残留代理";
+        $("home-verdict-title").textContent = "宽带连接残留旧代理，建议切回直连";
+        $("home-verdict-desc").textContent = "当前为本地宽带直连模式，但宽带条目仍指向 " + (px.pppoeProxyServer || "旧代理") + "。";
+        fixBtn.textContent = "切回直连";
+        fixBtn.dataset.action = "ensureDirectNow";
+      } else {
+        hPill.className = "pill-tag";
+        hPill.textContent = "本地直连";
+        $("home-verdict-title").textContent = "当前为本地宽带直连（默认）";
+        $("home-verdict-desc").textContent = "拨号后不走代理直接上网，并自动防护死代理断网。";
+        fixBtn.textContent = "测连通";
+        fixBtn.dataset.action = "probeFromHome";
+      }
     } else if (s.chineseEntries && s.chineseEntries.includes(cfg.connectionName)) {
       hPill.className = "pill-tag error";
       hPill.textContent = "中文名风险";
-      $("home-verdict-title").textContent = "当前宽带为中文名，代理易失效";
-      $("home-verdict-desc").textContent = "建议一键克隆为纯英文 Broadband 并清乱码。";
+      $("home-verdict-title").textContent = "开启代理同步时，中文宽带名易失效";
+      $("home-verdict-desc").textContent = "建议一键克隆为纯英文 Broadband 并清理乱码。";
       fixBtn.textContent = "迁移 Broadband";
       fixBtn.dataset.action = "migrateToEnglish";
     } else if (!px.isSynced) {
@@ -222,7 +273,7 @@
       fixBtn.dataset.action = "cleanMojibake";
     } else {
       hPill.className = "pill-tag";
-      hPill.textContent = "全部健康";
+      hPill.textContent = "代理已同步";
       $("home-verdict-title").textContent = "宽带与系统代理完全一致";
       $("home-verdict-desc").textContent = px.syncDetail;
       fixBtn.textContent = "立即同步";
@@ -258,8 +309,17 @@
     $("cmp-pppoe-meta").textContent = px.syncDetail;
 
     const badge = $("proxy-sync-badge");
-    badge.className = "sync-badge " + (deadProxy ? "error" : px.isSynced ? "" : "warn");
-    badge.textContent = deadProxy ? "死代理" : (px.isSynced ? "已同步" : "未同步");
+    const proxySyncOn = !!(s.config && s.config.proxySyncEnabled);
+    if (deadProxy) {
+      badge.className = "sync-badge error";
+      badge.textContent = "死代理";
+    } else if (!proxySyncOn && !px.pppoeProxyEnabled) {
+      badge.className = "sync-badge";
+      badge.textContent = "本地直连模式";
+    } else {
+      badge.className = "sync-badge " + (px.isSynced ? "" : "warn");
+      badge.textContent = px.isSynced ? "已同步" : "未同步";
+    }
 
     const selSrc = $("sel-migrate-src");
     selSrc.innerHTML = "";
@@ -305,9 +365,8 @@
   function renderSettings(s) {
     const cfg = s.config;
     const selConn = $("sel-connection");
-    const prevConn = formHydrated ? selConn.value : cfg.connectionName;
     selConn.innerHTML = "";
-    const entries = s.phonebookEntries || [];
+    const entries = (s.phonebookEntries || []).filter((e) => e.isPppoe !== false);
     if (entries.length === 0) {
       const opt = document.createElement("option");
       opt.value = cfg.connectionName || "Broadband";
@@ -317,15 +376,14 @@
       entries.forEach((e) => {
         const opt = document.createElement("option");
         opt.value = e.name;
-        const t = e.isPppoe === false ? "VPN" : (e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文");
+        const t = e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文";
         opt.textContent = `${e.name}（${t}）`;
         selConn.appendChild(opt);
       });
     }
-    if (prevConn) selConn.value = prevConn;
+    if (cfg.connectionName) selConn.value = cfg.connectionName;
 
     const selAdp = $("sel-adapter");
-    const prevAdp = formHydrated ? selAdp.value : (cfg.physicalAdapterName || "");
     selAdp.innerHTML = `<option value="">自动选择在线有线网卡</option>`;
     (s.adapters || []).filter((a) => a.isPhysical).forEach((a) => {
       const opt = document.createElement("option");
@@ -333,18 +391,21 @@
       opt.textContent = `${a.name}（${a.status} · ${a.isWifi ? "无线" : "有线"}）`;
       selAdp.appendChild(opt);
     });
-    selAdp.value = prevAdp;
+    selAdp.value = cfg.physicalAdapterName || "";
 
-    if (!formHydrated) {
+    // 始终同步后端权威开关状态，仅在用户正在输入账号密码表单时不覆盖输入框
+    if (!formHydrated || $("dial-form").style.display === "none") {
       $("inp-username").value = s.savedUsername || "";
-      $("chk-autodial").checked = !!cfg.autoDialEnabled;
-      $("chk-skip-other").checked = !!cfg.skipWhenOtherPhysicalInternet;
-      $("chk-proxysync").checked = !!cfg.proxySyncEnabled;
-      $("chk-auto-rescue").checked = !!cfg.autoRescueDeadProxy;
-      $("chk-min-tray").checked = !!cfg.minimizeToTray;
-      $("inp-delay").value = cfg.autostartDelaySeconds != null ? cfg.autostartDelaySeconds : 5;
-      formHydrated = true;
     }
+    $("chk-autodial").checked = !!cfg.autoDialEnabled;
+    $("chk-skip-other").checked = !!cfg.skipWhenOtherPhysicalInternet;
+    $("chk-proxysync").checked = !!cfg.proxySyncEnabled;
+    $("chk-auto-rescue").checked = !!cfg.autoRescueDeadProxy;
+    $("chk-min-tray").checked = !!cfg.minimizeToTray;
+    if (document.activeElement !== $("inp-delay")) {
+      $("inp-delay").value = cfg.autostartDelaySeconds != null ? cfg.autostartDelaySeconds : 5;
+    }
+    formHydrated = true;
 
     if (s.credentialMode === "windows") {
       $("hint-password").textContent = "系统托管凭据 · " + s.savedUsername + "（免输密码）";
@@ -384,7 +445,11 @@
   });
 
   // Onboarding clicks
-  $("step-1").addEventListener("click", () => { if (!$("step-1").classList.contains("done")) switchTab("proxy"); });
+  $("step-1").addEventListener("click", () => {
+    if ($("step-1").classList.contains("done")) return;
+    const syncOn = !!(snapshot && snapshot.config && snapshot.config.proxySyncEnabled);
+    switchTab(syncOn ? "proxy" : "settings");
+  });
   $("step-2").addEventListener("click", () => {
     if ($("step-2").classList.contains("done")) return;
     if (snapshot && snapshot.windowsHasSavedCred) invoke("importSystemCredential", {});
@@ -405,6 +470,11 @@
     const cfg = (snapshot && snapshot.config) || {};
     const mode = newMode || cfg.bootMode || "oneshot";
     const auto = newAutostart !== undefined ? newAutostart : !!(snapshot && snapshot.autostartInstalled);
+    if (auto && snapshot && !snapshot.hasCredential) {
+      $("home-chk-autostart").checked = false;
+      showToast(snapshot.windowsHasSavedCred ? "请先点「一键读取」绑定系统宽带凭据，再开启开机直连。" : "请先配置宽带账号密码，再开启开机直连。", true);
+      return;
+    }
     const minTray = mode === "daemon";
     $("chk-min-tray").checked = minTray;
     await invoke("saveSettings", { bootMode: mode, autostartEnabled: auto, minimizeToTray: minTray });
@@ -419,7 +489,16 @@
     if (act === "gotoSettings") { switchTab("settings"); return; }
     invoke(act, {}, e.currentTarget);
   });
-  $("btn-home-fix").addEventListener("click", (e) => { const a = e.currentTarget.dataset.action; if (a) invoke(a, {}, e.currentTarget); });
+  $("btn-home-fix").addEventListener("click", (e) => {
+    const a = e.currentTarget.dataset.action;
+    if (!a) return;
+    if (a === "probeFromHome") {
+      switchTab("proxy");
+      $("btn-probe-net").click();
+      return;
+    }
+    invoke(a, {}, e.currentTarget);
+  });
   $("home-alert-btn").addEventListener("click", (e) => { const a = e.currentTarget.dataset.action; if (a) invoke(a, {}, e.currentTarget); });
 
   $("btn-proxy-sync").addEventListener("click", (e) => invoke("syncProxyNow", {}, e.currentTarget));
@@ -472,6 +551,8 @@
   });
 
   function autoSaveToggle() {
+    const rawDelay = parseInt($("inp-delay").value, 10);
+    const safeDelay = Number.isNaN(rawDelay) ? 5 : Math.max(0, Math.min(120, rawDelay));
     invoke("saveSettings", {
       connectionName: $("sel-connection").value,
       physicalAdapterName: $("sel-adapter").value,
@@ -480,7 +561,7 @@
       proxySyncEnabled: $("chk-proxysync").checked,
       autoRescueDeadProxy: $("chk-auto-rescue").checked,
       minimizeToTray: $("chk-min-tray").checked,
-      autostartDelaySeconds: parseInt($("inp-delay").value, 10) || 5
+      autostartDelaySeconds: safeDelay
     });
   }
 
@@ -504,11 +585,11 @@
 
   function getPreviewSnapshot() {
     return {
-      version: "1.4.0",
+      version: "1.5.0",
       config: {
         connectionName: "Broadband",
         autoDialEnabled: true,
-        proxySyncEnabled: true,
+        proxySyncEnabled: false,
         autoRescueDeadProxy: true,
         proxyClientPath: "",
         physicalAdapterName: "以太网",
@@ -534,29 +615,28 @@
         { name: "WLAN", status: "Down", isPhysical: true, isWifi: true }
       ],
       proxyDiag: {
-        systemProxyEnabled: true,
-        systemProxyServer: "127.0.0.1:7892",
-        proxyPortListening: true,
+        systemProxyEnabled: false,
+        systemProxyServer: "",
+        proxyPortListening: false,
         pppoeEntryExists: true,
-        pppoeProxyEnabled: true,
-        pppoeProxyServer: "127.0.0.1:7892",
+        pppoeProxyEnabled: false,
+        pppoeProxyServer: "",
         isSynced: true,
-        syncDetail: "已同步（127.0.0.1:7892）",
-        mojibakeEntries: ["瀹藉甫杩炴帴"],
+        syncDetail: "系统未开代理，宽带连接为直连（一致）。",
+        mojibakeEntries: [],
         connectionEntries: [
-          { name: "DefaultConnectionSettings", flags: 3, proxyEnabled: true, proxyServer: "127.0.0.1:7892", isMojibake: false },
-          { name: "Broadband", flags: 3, proxyEnabled: true, proxyServer: "127.0.0.1:7892", isMojibake: false },
-          { name: "瀹藉甫杩炴帴", flags: 1, proxyEnabled: false, proxyServer: "127.0.0.1:7897", isMojibake: true }
+          { name: "DefaultConnectionSettings", flags: 1, proxyEnabled: false, proxyServer: "", isMojibake: false },
+          { name: "Broadband", flags: 1, proxyEnabled: false, proxyServer: "", isMojibake: false }
         ],
         hasBackup: true,
-        latestBackupTime: "20261128_193600"
+        latestBackupTime: "20261128_213000"
       },
       autostartInstalled: true,
       conflictingDialer: "",
       daemonState: "在线守护中",
       logs: [
-        { time: "19:36:12", level: "INFO", message: "YeLink v1.4.0 启动，检测到 Broadband 已在线。" },
-        { time: "19:36:13", level: "INFO", message: "已通过 WinINet 同步代理 127.0.0.1:7892 到 Broadband。" }
+        { time: "21:30:12", level: "INFO", message: "YeLink v1.5.0 启动，检测到 Broadband 已在线（本地宽带直连）。" },
+        { time: "21:30:13", level: "INFO", message: "宽带「Broadband」当前为本地直连模式。" }
       ]
     };
   }

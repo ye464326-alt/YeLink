@@ -14,6 +14,7 @@ namespace YeLink
         private Thread _worker;
         private volatile bool _running;
         private volatile bool _forceCheckNow;
+        private volatile bool _manualDisconnectPause;
         private DateTime _nextDialAllowed = DateTime.MinValue;
         private int _authFailures;
         private int _transientFailures;
@@ -32,23 +33,17 @@ namespace YeLink
         {
             bool changed = false;
             var entries = RasEngine.ListPhonebookEntries();
+            // 严格只从 PPPoE 宽带条目中选择，绝不回退选中 Windows VPN 条目
             var pppoeOnly = entries.Where(e => e.IsPppoe).ToList();
-            var pool = pppoeOnly.Count > 0 ? pppoeOnly : entries;
-            if (pool.Count > 0 && string.IsNullOrEmpty(RasEngine.ResolvePhonebookPath(_config.ConnectionName)))
+            bool currentIsValidPppoe = pppoeOnly.Any(e =>
+                string.Equals(e.Name, _config.ConnectionName, StringComparison.OrdinalIgnoreCase));
+            if (pppoeOnly.Count > 0 && !currentIsValidPppoe)
             {
-                var asciiFirst = pool.FirstOrDefault(e => !e.HasNonAscii);
-                _config.ConnectionName = (asciiFirst ?? pool[0]).Name;
+                var asciiFirst = pppoeOnly.FirstOrDefault(e => !e.HasNonAscii);
+                _config.ConnectionName = (asciiFirst ?? pppoeOnly[0]).Name;
                 changed = true;
             }
-            if (string.IsNullOrEmpty(_config.PhysicalAdapterName))
-            {
-                string eth = NetworkService.DetectDefaultEthernetName();
-                if (!string.IsNullOrEmpty(eth))
-                {
-                    _config.PhysicalAdapterName = eth;
-                    changed = true;
-                }
-            }
+            // 不再写死 PhysicalAdapterName，保持默认“自动选择在线有线网卡”，兼容 USB-C 拓展坞与换口
             if (changed) ConfigStore.Save(_config);
         }
 
@@ -64,12 +59,9 @@ namespace YeLink
 
             if (RasEngine.GetStatus(cfg.ConnectionName).Connected)
             {
-                if (cfg.ProxySyncEnabled)
-                {
-                    string syncMsg;
-                    ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out syncMsg);
-                }
-                AppLogger.Info("宽带「" + cfg.ConnectionName + "」已在线，单次模式退出。");
+                string policyMsg;
+                ProxyRepairService.ApplyPostDialNetworkPolicy(cfg, out policyMsg);
+                AppLogger.Info("宽带「" + cfg.ConnectionName + "」已在线（" + policyMsg + "），单次模式退出。");
                 return 0;
             }
 
@@ -117,12 +109,9 @@ namespace YeLink
                 if (outcome.ErrorCode == 0)
                 {
                     if (!cfg.HasEverConnected) { cfg.HasEverConnected = true; ConfigStore.Save(cfg); }
-                    if (cfg.ProxySyncEnabled)
-                    {
-                        string syncMsg;
-                        ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out syncMsg);
-                    }
-                    AppLogger.Info("开机自动拨号成功，进程已干净退出（不常驻托盘）。");
+                    string policyMsg;
+                    ProxyRepairService.ApplyPostDialNetworkPolicy(cfg, out policyMsg);
+                    AppLogger.Info("开机自动拨号成功（" + policyMsg + "），进程已干净退出（不常驻托盘）。");
                     return 0;
                 }
                 AppLogger.Error("开机单次拨号失败 [" + outcome.ErrorCode + "]：" + outcome.Message);
@@ -165,6 +154,7 @@ namespace YeLink
             sb.AppendLine("版本: v" + snap.Version + " | 系统: " + Environment.OSVersion.VersionString);
             sb.AppendLine("宽带: " + snap.Config.ConnectionName + " (" + (RasEngine.HasNonAscii(snap.Config.ConnectionName) ? "中文名!" : "英文规范") + ") | 状态: " + snap.RasStatus.StateText + " | IPv4: " + maskedIp + " | IPv6: " + (string.IsNullOrEmpty(snap.RasStatus.Ipv6) ? "无" : "已分配"));
             sb.AppendLine("凭据: " + snap.CredentialMode + " (" + maskedUser + ") | 开机模式: " + snap.Config.BootMode + " | 自启: " + (snap.AutostartInstalled ? "已开" : "未开"));
+            sb.AppendLine("出口模式: " + (snap.Config.ProxySyncEnabled ? "跟随系统代理" : "本地宽带直连（默认）") + " | 死代理自愈: " + (snap.Config.AutoRescueDeadProxy ? "开" : "关"));
             sb.AppendLine("系统代理: " + (snap.ProxyDiag.SystemProxyEnabled ? snap.ProxyDiag.SystemProxyServer : "直连") + " (端口监听: " + (snap.ProxyDiag.ProxyPortListening ? "是" : "否") + ")");
             sb.AppendLine("宽带代理同步: " + (snap.ProxyDiag.IsSynced ? "一致" : "不一致") + " | 详情: " + snap.ProxyDiag.SyncDetail);
             sb.AppendLine("注册表乱码项: " + (snap.ProxyDiag.MojibakeEntries.Count == 0 ? "0" : string.Join(", ", snap.ProxyDiag.MojibakeEntries)));
@@ -216,6 +206,7 @@ namespace YeLink
         {
             if (e.Mode == PowerModes.Resume)
             {
+                _manualDisconnectPause = false;
                 _nextDialAllowed = DateTime.MinValue;
                 _transientFailures = 0;
                 _forceCheckNow = true;
@@ -246,26 +237,49 @@ namespace YeLink
                 {
                     YeLinkConfig cfg = GetConfig();
 
-                    // 1. Proxy Sync & Dead-Proxy Auto-Rescue Watchdog (runs every ~3 seconds)
+                    // 1. Direct-First Protection & Optional Proxy Sync Watchdog (runs every ~3 seconds)
                     if (!string.IsNullOrWhiteSpace(cfg.ConnectionName))
                     {
                         var diag = ProxyRepairService.Diagnose(cfg.ConnectionName);
 
-                        if (cfg.AutoRescueDeadProxy && diag.SystemProxyEnabled && !diag.ProxyPortListening)
+                        if (diag.SystemProxyEnabled && !diag.ProxyPortListening)
                         {
-                            _deadProxyStrikes++;
-                            // 连续两次检测（约 6 秒）仍未监听，避免代理重启瞬间误判
-                            if (_deadProxyStrikes >= 2)
+                            if (cfg.AutoRescueDeadProxy)
                             {
-                                _deadProxyStrikes = 0;
-                                ProxyRepairService.ResetToDirectRescue(cfg.ConnectionName);
-                                NotifyChanged();
+                                _deadProxyStrikes++;
+                                // 连续两次检测（约 6 秒）仍未监听，避免代理重启瞬间误判
+                                if (_deadProxyStrikes >= 2)
+                                {
+                                    _deadProxyStrikes = 0;
+                                    ProxyRepairService.ResetToDirectRescue(cfg.ConnectionName);
+                                    NotifyChanged();
+                                }
+                            }
+                            else if (diag.PppoeProxyEnabled && RasEngine.ResolvePhonebookPath(cfg.ConnectionName) != null)
+                            {
+                                string dMsg;
+                                if (ProxyRepairService.EnsureDirectForConnection(cfg.ConnectionName, out dMsg))
+                                {
+                                    NotifyChanged();
+                                }
                             }
                         }
                         else
                         {
                             _deadProxyStrikes = 0;
-                            if (cfg.ProxySyncEnabled && !diag.IsSynced && RasEngine.ResolvePhonebookPath(cfg.ConnectionName) != null)
+                            if (!cfg.ProxySyncEnabled)
+                            {
+                                // 本地宽带直连模式（默认）：如果宽带本身残留着代理设置，自动清回直连
+                                if (diag.PppoeProxyEnabled && RasEngine.ResolvePhonebookPath(cfg.ConnectionName) != null)
+                                {
+                                    string dMsg;
+                                    if (ProxyRepairService.EnsureDirectForConnection(cfg.ConnectionName, out dMsg))
+                                    {
+                                        NotifyChanged();
+                                    }
+                                }
+                            }
+                            else if (!diag.IsSynced && RasEngine.ResolvePhonebookPath(cfg.ConnectionName) != null)
                             {
                                 string msg;
                                 if (ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out msg))
@@ -299,6 +313,12 @@ namespace YeLink
 
         private void RunAutoDialTick(YeLinkConfig cfg)
         {
+            if (_manualDisconnectPause)
+            {
+                _daemonState = "已手动断开（点立即拨号恢复）";
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(cfg.ConnectionName))
             {
                 _daemonState = "未选择宽带连接";
@@ -378,11 +398,8 @@ namespace YeLink
                 }
                 _daemonState = "在线守护中";
                 AppLogger.Info("自动拨号成功：" + cfg.ConnectionName);
-                if (cfg.ProxySyncEnabled)
-                {
-                    string syncMsg;
-                    ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out syncMsg);
-                }
+                string policyMsg;
+                ProxyRepairService.ApplyPostDialNetworkPolicy(cfg, out policyMsg);
                 NotifyChanged();
                 return;
             }
@@ -463,9 +480,35 @@ namespace YeLink
             }
         }
 
+        public bool HasEffectiveCredential(YeLinkConfig cfg)
+        {
+            if (cfg == null) return false;
+            string winUser;
+            bool winHasPwd;
+            if (cfg.UseWindowsSavedCredential &&
+                RasEngine.ProbeWindowsSavedCredential(cfg.ConnectionName, out winUser, out winHasPwd) &&
+                winHasPwd && !string.IsNullOrEmpty(winUser))
+            {
+                return true;
+            }
+            try { return CredentialService.Load() != null; } catch { return false; }
+        }
+
+        public string DisconnectManual()
+        {
+            YeLinkConfig cfg = GetConfig();
+            _manualDisconnectPause = true;
+            _daemonState = "已手动断开（点立即拨号恢复）";
+            bool ok = RasEngine.HangUp(cfg.ConnectionName);
+            AppLogger.Info("用户手动断开宽带连接「" + cfg.ConnectionName + "」，已暂停自动重连。");
+            NotifyChanged();
+            return ok ? "已断开宽带连接（已暂停自动重连，点「立即拨号」即可重连）。" : "断开请求已发出，请稍后刷新查看。";
+        }
+
         public string DialNowManual()
         {
             YeLinkConfig cfg = GetConfig();
+            _manualDisconnectPause = false;
             var status = RasEngine.GetStatus(cfg.ConnectionName);
             if (status.Connected) return "当前已连接，无需重复拨号。";
 
@@ -489,14 +532,11 @@ namespace YeLink
             if (outcome.ErrorCode == 0)
             {
                 if (!cfg.HasEverConnected) { cfg.HasEverConnected = true; ConfigStore.Save(cfg); }
-                if (cfg.ProxySyncEnabled)
-                {
-                    string syncMsg;
-                    ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out syncMsg);
-                }
+                string policyMsg;
+                ProxyRepairService.ApplyPostDialNetworkPolicy(cfg, out policyMsg);
                 _daemonState = "在线守护中";
                 NotifyChanged();
-                return "拨号成功，连接已建立。";
+                return "拨号成功，" + policyMsg;
             }
             throw new InvalidOperationException("拨号失败 [" + outcome.ErrorCode + "]：" + outcome.Message);
         }

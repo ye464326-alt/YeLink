@@ -195,6 +195,86 @@ namespace YeLink
             return Encoding.UTF8.GetString(bytes);
         }
 
+        public static List<PhonebookEntryInfo> ParsePhonebookText(string text, string phonebookPath, bool isAllUsers)
+        {
+            var list = new List<PhonebookEntryInfo>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(text)) return list;
+
+            var lines = text.Replace("\r\n", "\n").Split('\n');
+            string curName = null;
+            int curType = 0;
+            int curVpnStrategy = 0;
+            bool curHasPppoeDevice = false;
+            bool curHasVpnDevice = false;
+
+            Action flush = () =>
+            {
+                if (!string.IsNullOrEmpty(curName) && seen.Add(curName))
+                {
+                    bool isVpn = (curType == 2) || (curVpnStrategy > 0) || curHasVpnDevice;
+                    bool isPppoe = !isVpn && ((curType == 5) || curHasPppoeDevice);
+                    list.Add(new PhonebookEntryInfo
+                    {
+                        Name = curName,
+                        HasNonAscii = HasNonAscii(curName),
+                        PhonebookPath = phonebookPath,
+                        IsAllUsers = isAllUsers,
+                        EntryType = curType,
+                        IsPppoe = isPppoe
+                    });
+                }
+            };
+
+            foreach (string raw in lines)
+            {
+                string t = raw.Trim();
+                if (t.StartsWith("[") && t.EndsWith("]"))
+                {
+                    flush();
+                    curName = t.Substring(1, t.Length - 2).Trim();
+                    curType = 0;
+                    curVpnStrategy = 0;
+                    curHasPppoeDevice = false;
+                    curHasVpnDevice = false;
+                }
+                else if (curName != null)
+                {
+                    if (t.StartsWith("Type=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int parsed;
+                        if (int.TryParse(t.Substring(5).Trim(), out parsed)) curType = parsed;
+                    }
+                    else if (t.StartsWith("VpnStrategy=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int parsed;
+                        if (int.TryParse(t.Substring(12).Trim(), out parsed)) curVpnStrategy = parsed;
+                    }
+                    else if (t.StartsWith("Port=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string val = t.Substring(5).Trim();
+                        if (val.StartsWith("PPPoE", StringComparison.OrdinalIgnoreCase)) curHasPppoeDevice = true;
+                        else if (val.StartsWith("VPN", StringComparison.OrdinalIgnoreCase)) curHasVpnDevice = true;
+                    }
+                    else if (t.StartsWith("Device=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string val = t.Substring(7).Trim();
+                        if (val.IndexOf("PPPoE", StringComparison.OrdinalIgnoreCase) >= 0) curHasPppoeDevice = true;
+                        else if (val.IndexOf("VPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 val.IndexOf("IKEv2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 val.IndexOf("L2TP", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 val.IndexOf("PPTP", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 val.IndexOf("SSTP", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            curHasVpnDevice = true;
+                        }
+                    }
+                }
+            }
+            flush();
+            return list;
+        }
+
         public static List<PhonebookEntryInfo> ListPhonebookEntries()
         {
             var list = new List<PhonebookEntryInfo>();
@@ -212,53 +292,10 @@ namespace YeLink
                 {
                     Encoding enc;
                     string text = ReadTextDetectEncoding(item.Path, out enc);
-                    var lines = text.Replace("\r\n", "\n").Split('\n');
-                    string curName = null;
-                    int curType = 5;
-                    bool curHasPppoeDevice = false;
-
-                    Action flush = () =>
+                    foreach (var entry in ParsePhonebookText(text, item.Path, item.IsAllUsers))
                     {
-                        if (!string.IsNullOrEmpty(curName) && seen.Add(curName))
-                        {
-                            bool isPppoe = (curType == 5) || curHasPppoeDevice;
-                            list.Add(new PhonebookEntryInfo
-                            {
-                                Name = curName,
-                                HasNonAscii = HasNonAscii(curName),
-                                PhonebookPath = item.Path,
-                                IsAllUsers = item.IsAllUsers,
-                                EntryType = curType,
-                                IsPppoe = isPppoe
-                            });
-                        }
-                    };
-
-                    foreach (string raw in lines)
-                    {
-                        string t = raw.Trim();
-                        if (t.StartsWith("[") && t.EndsWith("]"))
-                        {
-                            flush();
-                            curName = t.Substring(1, t.Length - 2).Trim();
-                            curType = 5;
-                            curHasPppoeDevice = false;
-                        }
-                        else if (curName != null)
-                        {
-                            if (t.StartsWith("Type=", StringComparison.OrdinalIgnoreCase))
-                            {
-                                int parsed;
-                                if (int.TryParse(t.Substring(5).Trim(), out parsed)) curType = parsed;
-                            }
-                            else if (t.Equals("Device=PPPoE", StringComparison.OrdinalIgnoreCase) ||
-                                     t.Equals("MEDIA=rastapi", StringComparison.OrdinalIgnoreCase))
-                            {
-                                curHasPppoeDevice = true;
-                            }
-                        }
+                        if (seen.Add(entry.Name)) list.Add(entry);
                     }
-                    flush();
                 }
                 catch
                 {
@@ -489,8 +526,13 @@ namespace YeLink
         public static RasStatusInfo GetStatus(string connectionName)
         {
             var conns = EnumActiveConnections();
+            var pppoeNames = new HashSet<string>(
+                ListPhonebookEntries().Where(e => e.IsPppoe).Select(e => e.Name),
+                StringComparer.OrdinalIgnoreCase);
             var otherActive = conns.FirstOrDefault(c =>
-                c.State == 8192 && !string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase));
+                c.State == 8192 &&
+                !string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) &&
+                pppoeNames.Contains(c.EntryName));
             string activeOtherName = otherActive != null ? otherActive.EntryName : "";
 
             var connected = conns.FirstOrDefault(c =>

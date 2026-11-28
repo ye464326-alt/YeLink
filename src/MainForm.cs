@@ -124,7 +124,7 @@ namespace YeLink
             _trayIcon = new NotifyIcon
             {
                 Icon = Icon,
-                Text = "YeLink · 校园宽带与代理直通",
+                Text = "YeLink · 校园宽带自动拨号",
                 ContextMenuStrip = menu,
                 Visible = _startHidden || _daemon.GetConfig().MinimizeToTray || _daemon.GetConfig().BootMode == "daemon"
             };
@@ -139,20 +139,26 @@ namespace YeLink
 
             string tone;
             string tip;
+            bool proxySyncOn = snap.Config != null && snap.Config.ProxySyncEnabled;
+            bool deadProxy = snap.ProxyDiag != null && snap.ProxyDiag.SystemProxyEnabled && !snap.ProxyDiag.ProxyPortListening;
+            bool directResidual = !proxySyncOn && snap.ProxyDiag != null && snap.ProxyDiag.PppoeProxyEnabled;
+            bool syncMismatch = proxySyncOn && snap.ProxyDiag != null && !snap.ProxyDiag.IsSynced;
+            bool hasMojibake = proxySyncOn && snap.ProxyDiag != null && snap.ProxyDiag.MojibakeEntries != null && snap.ProxyDiag.MojibakeEntries.Count > 0;
+
             if (snap.RasStatus == null || !snap.RasStatus.Connected)
             {
                 tone = "error";
                 tip = "YeLink · 宽带未连接";
             }
-            else if (snap.ProxyDiag != null && (!snap.ProxyDiag.IsSynced || (snap.ProxyDiag.SystemProxyEnabled && !snap.ProxyDiag.ProxyPortListening) || (snap.ProxyDiag.MojibakeEntries != null && snap.ProxyDiag.MojibakeEntries.Count > 0)))
+            else if (deadProxy || directResidual || syncMismatch || hasMojibake)
             {
                 tone = "warn";
-                tip = "YeLink · 宽带在线（代理待同步或有异常）";
+                tip = deadProxy ? "YeLink · 检测到死代理，点击恢复直连" : "YeLink · 宽带在线（待修复代理设置）";
             }
             else
             {
                 tone = "ok";
-                tip = "YeLink · 宽带与代理链路正常";
+                tip = proxySyncOn ? "YeLink · 宽带与代理链路正常" : "YeLink · 宽带本地直连正常";
             }
 
             _trayIcon.Text = tip;
@@ -322,12 +328,32 @@ namespace YeLink
 
                     _daemon.UpdateConfig(cfg);
 
+                    if (p.ProxySyncEnabled.HasValue && !string.IsNullOrWhiteSpace(cfg.ConnectionName))
+                    {
+                        string policyMsg;
+                        ProxyRepairService.ApplyPostDialNetworkPolicy(cfg, out policyMsg);
+                    }
+
                     if (p.AutostartEnabled.HasValue)
                     {
                         if (p.AutostartEnabled.Value)
+                        {
+                            if (!_daemon.HasEffectiveCredential(cfg))
+                                throw new InvalidOperationException("请先点击「一键读取」或填写并保存宽带账号密码，再开启开机直连。");
                             AutostartService.Install(Application.ExecutablePath, cfg.AutostartDelaySeconds, cfg.BootMode);
+                        }
                         else
+                        {
                             AutostartService.Uninstall();
+                        }
+                    }
+                    else if (p.AutostartDelaySeconds.HasValue || !string.IsNullOrWhiteSpace(p.BootMode))
+                    {
+                        string autoDetail;
+                        if (AutostartService.IsInstalled(out autoDetail))
+                        {
+                            AutostartService.Install(Application.ExecutablePath, cfg.AutostartDelaySeconds, cfg.BootMode);
+                        }
                     }
                     msg = "设置已保存并生效。";
                     break;
@@ -411,17 +437,29 @@ namespace YeLink
 
                 case "launchProxyAndSync":
                     if (string.IsNullOrWhiteSpace(cfg.ProxyClientPath) || !File.Exists(cfg.ProxyClientPath))
-                        throw new InvalidOperationException("请先在「设置 → 高级选项」关联你的代理客户端主程序。");
+                        throw new InvalidOperationException("请先在「设置 → 高级工具」关联你的代理客户端主程序。");
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = cfg.ProxyClientPath,
                         WorkingDirectory = Path.GetDirectoryName(cfg.ProxyClientPath),
                         UseShellExecute = true
                     });
-                    System.Threading.Thread.Sleep(2500);
+                    // 最多等待 6 秒直到代理客户端开启系统代理且端口开始监听
+                    for (int waitIdx = 0; waitIdx < 12; waitIdx++)
+                    {
+                        System.Threading.Thread.Sleep(500);
+                        var dCheck = ProxyRepairService.Diagnose(cfg.ConnectionName);
+                        if (dCheck.SystemProxyEnabled && dCheck.ProxyPortListening) break;
+                    }
+                    var postLaunchDiag = ProxyRepairService.Diagnose(cfg.ConnectionName);
+                    if (postLaunchDiag.SystemProxyEnabled && postLaunchDiag.ProxyPortListening && !cfg.ProxySyncEnabled)
+                    {
+                        cfg.ProxySyncEnabled = true;
+                        _daemon.UpdateConfig(cfg);
+                    }
                     string sMsg;
                     ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out sMsg);
-                    msg = "已启动 " + Path.GetFileName(cfg.ProxyClientPath) + " 并同步宽带代理。";
+                    msg = "已启动 " + Path.GetFileName(cfg.ProxyClientPath) + "：" + sMsg;
                     break;
 
                 case "dialNow":
@@ -429,14 +467,27 @@ namespace YeLink
                     break;
 
                 case "disconnectNow":
-                    bool discOk = RasEngine.HangUp(cfg.ConnectionName);
-                    msg = discOk ? "已断开宽带连接。" : "断开请求已发出，请稍后刷新查看。";
+                    msg = _daemon.DisconnectManual();
+                    break;
+
+                case "ensureDirectNow":
+                    string dirMsg;
+                    if (!ProxyRepairService.EnsureDirectForConnection(cfg.ConnectionName, out dirMsg))
+                        throw new InvalidOperationException(dirMsg);
+                    msg = dirMsg;
                     break;
 
                 case "syncProxyNow":
+                    var preSyncDiag = ProxyRepairService.Diagnose(cfg.ConnectionName);
                     string syncDetail;
                     if (!ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out syncDetail))
                         throw new InvalidOperationException(syncDetail);
+                    if (preSyncDiag.SystemProxyEnabled && preSyncDiag.ProxyPortListening && !cfg.ProxySyncEnabled)
+                    {
+                        cfg.ProxySyncEnabled = true;
+                        _daemon.UpdateConfig(cfg);
+                        syncDetail += "（已自动开启宽带代理同步，避免被切回直连）";
+                    }
                     msg = syncDetail;
                     break;
 
@@ -452,7 +503,7 @@ namespace YeLink
                     string src = p.SourceConnection;
                     if (string.IsNullOrWhiteSpace(src))
                     {
-                        var firstCn = RasEngine.ListPhonebookEntries().Find(e => e.HasNonAscii);
+                        var firstCn = RasEngine.ListPhonebookEntries().Find(e => e.IsPppoe && e.HasNonAscii);
                         src = firstCn != null ? firstCn.Name : cfg.ConnectionName;
                     }
                     string dst = string.IsNullOrWhiteSpace(p.TargetConnection) ? "Broadband" : p.TargetConnection.Trim();

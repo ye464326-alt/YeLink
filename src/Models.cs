@@ -10,7 +10,7 @@ namespace YeLink
     public static class AppMeta
     {
         public const string AppName = "YeLink";
-        public const string Version = "1.4.0";
+        public const string Version = "1.5.0";
         public const string TaskName = "YeLink-AutoDial";
         public const string SingleInstanceMutex = "Local\\YeLink_App_Mutex_v1";
         public const string ShowWindowEvent = "Local\\YeLink_ShowWindow_Event_v1";
@@ -91,13 +91,18 @@ namespace YeLink
         [DataMember(Name = "proxyClientPath")]
         public string ProxyClientPath { get; set; }
 
+        [DataMember(Name = "configVersion")]
+        public int ConfigVersion { get; set; }
+
+        public const int CurrentConfigVersion = 2;
+
         public static YeLinkConfig CreateDefault()
         {
             return new YeLinkConfig
             {
                 ConnectionName = "Broadband",
                 AutoDialEnabled = true,
-                ProxySyncEnabled = true,
+                ProxySyncEnabled = false,
                 CheckIntervalSeconds = 8,
                 RetryBaseSeconds = 5,
                 RetryMaxSeconds = 300,
@@ -111,8 +116,9 @@ namespace YeLink
                 UseWindowsSavedCredential = false,
                 BootMode = "oneshot",
                 HasEverConnected = false,
-                AutoRescueDeadProxy = false,
-                ProxyClientPath = ""
+                AutoRescueDeadProxy = true,
+                ProxyClientPath = "",
+                ConfigVersion = CurrentConfigVersion
             };
         }
 
@@ -177,7 +183,25 @@ namespace YeLink
                     string json = File.ReadAllText(target, Encoding.UTF8);
                     YeLinkConfig cfg = JsonHelper.Deserialize<YeLinkConfig>(json);
                     if (cfg == null) cfg = YeLinkConfig.CreateDefault();
+                    bool migrated = false;
+                    if (cfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
+                    {
+                        // 从 v1.4 及更早版本升级：切回默认本地宽带直连并默认开启死代理自动自愈
+                        cfg.ProxySyncEnabled = false;
+                        cfg.AutoRescueDeadProxy = true;
+                        cfg.ConfigVersion = YeLinkConfig.CurrentConfigVersion;
+                        migrated = true;
+                    }
                     cfg.Normalize();
+                    if (migrated)
+                    {
+                        try
+                        {
+                            File.WriteAllText(target, JsonHelper.Serialize(cfg), new UTF8Encoding(false));
+                            AppLogger.Info("已将旧版配置升级为默认本地宽带直连模式（死代理自愈已开启）。");
+                        }
+                        catch { }
+                    }
                     return cfg;
                 }
                 catch

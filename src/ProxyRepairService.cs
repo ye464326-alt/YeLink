@@ -245,6 +245,11 @@ namespace YeLink
             };
         }
 
+        public static bool IsProxyServerAlive(string proxyServer)
+        {
+            return CheckProxyPortListening(proxyServer);
+        }
+
         private static bool CheckProxyPortListening(string proxyServer)
         {
             if (string.IsNullOrWhiteSpace(proxyServer)) return false;
@@ -283,45 +288,17 @@ namespace YeLink
             return false;
         }
 
-        public static bool SyncSystemProxyToPppoe(string connectionName, out string detail)
+        private static bool SetWinInetConnectionOptions(string connectionName, int flags, string proxyServer, string proxyBypass, string pacUrl, out int win32Error)
         {
-            detail = "";
-            if (string.IsNullOrWhiteSpace(connectionName))
-            {
-                detail = "宽带连接名为空，无法同步代理。";
-                return false;
-            }
-
-            bool sysEnabled = false;
-            string sysServer = "";
-            string sysBypass = "<local>";
-            string sysPac = "";
-
-            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, false))
-            {
-                if (key != null)
-                {
-                    object en = key.GetValue("ProxyEnable");
-                    sysEnabled = en != null && Convert.ToInt32(en) != 0;
-                    sysServer = (key.GetValue("ProxyServer") as string ?? "").Trim();
-                    string rawBypass = key.GetValue("ProxyOverride") as string;
-                    if (!string.IsNullOrWhiteSpace(rawBypass)) sysBypass = rawBypass;
-                    sysPac = (key.GetValue("AutoConfigURL") as string ?? "").Trim();
-                }
-            }
-
-            int flags = PROXY_TYPE_DIRECT;
-            if (sysEnabled && !string.IsNullOrEmpty(sysServer)) flags |= PROXY_TYPE_PROXY;
-            if (!string.IsNullOrEmpty(sysPac)) flags |= PROXY_TYPE_AUTO_PROXY_URL;
-
+            win32Error = 0;
             var options = new INTERNET_PER_CONN_OPTION[4];
             options[0].dwOption = INTERNET_PER_CONN_FLAGS;
             options[0].Value.dwValue = flags;
 
-            IntPtr pServer = Marshal.StringToHGlobalUni(sysServer);
-            IntPtr pBypass = Marshal.StringToHGlobalUni(sysBypass);
-            IntPtr pPac = Marshal.StringToHGlobalUni(sysPac);
-            IntPtr pConn = Marshal.StringToHGlobalUni(connectionName);
+            IntPtr pServer = Marshal.StringToHGlobalUni(proxyServer ?? "");
+            IntPtr pBypass = Marshal.StringToHGlobalUni(string.IsNullOrWhiteSpace(proxyBypass) ? "<local>" : proxyBypass);
+            IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl ?? "");
+            IntPtr pConn = string.IsNullOrWhiteSpace(connectionName) ? IntPtr.Zero : Marshal.StringToHGlobalUni(connectionName);
             IntPtr pOptions = IntPtr.Zero;
             IntPtr pList = IntPtr.Zero;
 
@@ -358,30 +335,144 @@ namespace YeLink
                 bool ok = InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, pList, list.dwSize);
                 if (!ok)
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    detail = "WinINet 同步代理失败（Win32 错误 " + err + "）。请确认连接名「" + connectionName + "」存在。";
-                    AppLogger.Error(detail);
+                    win32Error = Marshal.GetLastWin32Error();
                     return false;
                 }
-
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-
-                detail = (flags == PROXY_TYPE_DIRECT)
-                    ? "已将宽带「" + connectionName + "」同步为直连。"
-                    : "已通过 WinINet 将系统代理（" + (string.IsNullOrEmpty(sysServer) ? sysPac : sysServer) + "）同步到宽带「" + connectionName + "」。";
-                AppLogger.Info(detail);
                 return true;
             }
             finally
             {
                 if (pList != IntPtr.Zero) Marshal.FreeHGlobal(pList);
                 if (pOptions != IntPtr.Zero) Marshal.FreeHGlobal(pOptions);
-                Marshal.FreeHGlobal(pConn);
+                if (pConn != IntPtr.Zero) Marshal.FreeHGlobal(pConn);
                 Marshal.FreeHGlobal(pServer);
                 Marshal.FreeHGlobal(pBypass);
                 Marshal.FreeHGlobal(pPac);
             }
+        }
+
+        public static bool EnsureDirectForConnection(string connectionName, out string detail)
+        {
+            detail = "";
+            if (string.IsNullOrWhiteSpace(connectionName))
+            {
+                detail = "宽带连接名为空。";
+                return false;
+            }
+
+            int err;
+            bool ok = SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out err);
+            if (!ok)
+            {
+                detail = "设置宽带「" + connectionName + "」为本地直连失败（Win32 错误 " + err + "）。";
+                AppLogger.Error(detail);
+                return false;
+            }
+
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+            detail = "已确保宽带「" + connectionName + "」使用本地直连。";
+            AppLogger.Info(detail);
+            return true;
+        }
+
+        public static bool ApplyPostDialNetworkPolicy(YeLinkConfig cfg, out string detail)
+        {
+            detail = "";
+            if (cfg == null || string.IsNullOrWhiteSpace(cfg.ConnectionName))
+            {
+                detail = "未配置宽带连接名。";
+                return false;
+            }
+
+            var diag = Diagnose(cfg.ConnectionName);
+            bool deadProxy = diag.SystemProxyEnabled && !diag.ProxyPortListening;
+
+            if (deadProxy)
+            {
+                if (cfg.AutoRescueDeadProxy)
+                {
+                    detail = ResetToDirectRescue(cfg.ConnectionName);
+                    return true;
+                }
+                bool directOk = EnsureDirectForConnection(cfg.ConnectionName, out detail);
+                detail = "检测到系统代理端口未监听（死代理），已将宽带保持为本地直连。";
+                return directOk;
+            }
+
+            if (!cfg.ProxySyncEnabled)
+            {
+                if (diag.PppoeProxyEnabled)
+                {
+                    return EnsureDirectForConnection(cfg.ConnectionName, out detail);
+                }
+                detail = "宽带「" + cfg.ConnectionName + "」当前为本地直连模式。";
+                return true;
+            }
+
+            return SyncSystemProxyToPppoe(cfg.ConnectionName, out detail);
+        }
+
+        public static bool SyncSystemProxyToPppoe(string connectionName, out string detail)
+        {
+            detail = "";
+            if (string.IsNullOrWhiteSpace(connectionName))
+            {
+                detail = "宽带连接名为空，无法同步代理。";
+                return false;
+            }
+
+            bool sysEnabled = false;
+            string sysServer = "";
+            string sysBypass = "<local>";
+            string sysPac = "";
+
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, false))
+            {
+                if (key != null)
+                {
+                    object en = key.GetValue("ProxyEnable");
+                    sysEnabled = en != null && Convert.ToInt32(en) != 0;
+                    sysServer = (key.GetValue("ProxyServer") as string ?? "").Trim();
+                    string rawBypass = key.GetValue("ProxyOverride") as string;
+                    if (!string.IsNullOrWhiteSpace(rawBypass)) sysBypass = rawBypass;
+                    sysPac = (key.GetValue("AutoConfigURL") as string ?? "").Trim();
+                }
+            }
+
+            // 安全门禁：系统代理指向未监听的死端口时，绝不把死代理写入宽带连接，防止断网
+            if (sysEnabled && !string.IsNullOrEmpty(sysServer) && !CheckProxyPortListening(sysServer))
+            {
+                int directErr;
+                SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out directErr);
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                detail = "检测到系统代理（" + sysServer + "）端口未监听，已拒绝同步死代理并将宽带「" + connectionName + "」保持为本地直连。";
+                AppLogger.Warn(detail);
+                return true;
+            }
+
+            int flags = PROXY_TYPE_DIRECT;
+            if (sysEnabled && !string.IsNullOrEmpty(sysServer)) flags |= PROXY_TYPE_PROXY;
+            if (!string.IsNullOrEmpty(sysPac)) flags |= PROXY_TYPE_AUTO_PROXY_URL;
+
+            int err;
+            bool ok = SetWinInetConnectionOptions(connectionName, flags, sysServer, sysBypass, sysPac, out err);
+            if (!ok)
+            {
+                detail = "WinINet 同步代理失败（Win32 错误 " + err + "）。请确认连接名「" + connectionName + "」存在。";
+                AppLogger.Error(detail);
+                return false;
+            }
+
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+
+            detail = (flags == PROXY_TYPE_DIRECT)
+                ? "已将宽带「" + connectionName + "」同步为本地直连。"
+                : "已通过 WinINet 将系统代理（" + (string.IsNullOrEmpty(sysServer) ? sysPac : sysServer) + "）同步到宽带「" + connectionName + "」。";
+            AppLogger.Info(detail);
+            return true;
         }
 
         public static string CreateBackupFolder()
@@ -471,11 +562,11 @@ namespace YeLink
                 }
             }
 
-            string syncMsg;
-            SyncSystemProxyToPppoe(targetName, out syncMsg);
-
             config.ConnectionName = targetName;
             ConfigStore.Save(config);
+
+            string syncMsg;
+            ApplyPostDialNetworkPolicy(config, out syncMsg);
 
             string summary = string.Format("迁移完成：已就绪英文宽带「{0}」，清理 {1} 条乱码项，{2}（已备份至 {3}）。",
                 targetName, cleaned, syncMsg, Path.GetFileName(backupDir));
@@ -557,16 +648,18 @@ namespace YeLink
                 }
             }
 
-            // Update default LAN + current PPPoE connection to direct via WinINet
-            string dummy;
+            // Flush both default LAN (DefaultConnectionSettings) and target PPPoE connection to DIRECT via WinINet
+            int lanErr;
+            SetWinInetConnectionOptions(null, PROXY_TYPE_DIRECT, "", "<local>", "", out lanErr);
             if (!string.IsNullOrWhiteSpace(connectionName))
             {
-                SyncSystemProxyToPppoe(connectionName, out dummy);
+                int pppoeErr;
+                SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out pppoeErr);
             }
             InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
             InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
 
-            string summary = "已完成死代理急救：已关闭系统失效代理并将宽带恢复为直连（备份：" + Path.GetFileName(backupDir) + "）。";
+            string summary = "已恢复本地直连：关闭系统失效代理，并将默认网络与宽带均重置为直连（备份：" + Path.GetFileName(backupDir) + "）。";
             AppLogger.Info(summary);
             return summary;
         }
