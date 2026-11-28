@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#05AD83"/>
+      <stop offset="55%" stop-color="#008966"/>
+      <stop offset="100%" stop-color="#006048"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#003326" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle Tile -->
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- Interlocking YeLink Signal Loops -->
+  <g filter="url(#shadow)" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Upper-right link arc -->
+    <path d="M 103 153 a 35 35 0 0 1 0 -50 l 22 -22 a 35 35 0 0 1 50 50 l -11 11"/>
+    <!-- Lower-left link arc -->
+    <path d="M 153 103 a 35 35 0 0 1 0 50 l -22 22 a 35 35 0 0 1 -50 -50 l 11 -11"/>
+  </g>
+
+  <!-- Live Signal Center Pulse Dot -->
+  <circle cx="128" cy="128" r="11" fill="#A7F3D0"/>
+</svg>

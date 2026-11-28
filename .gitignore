@@ -1,0 +1,18 @@
+# Local working drafts, render scripts, and planning notes
+work/
+.planning/
+
+# Build outputs and release archives (distributed via GitHub Releases)
+outputs/
+*.zip
+*.7z
+
+# Editor and OS junk
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.user
