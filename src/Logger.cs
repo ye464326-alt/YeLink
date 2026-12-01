@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace YeLink
 {
@@ -9,8 +10,14 @@ namespace YeLink
     {
         private static readonly object SyncLock = new object();
         private static readonly List<LogEntry> Ring = new List<LogEntry>();
+        private static readonly Regex LineRegex = new Regex(@"^\[(\d{4}-\d{2}-\d{2}\s+)?(\d{2}:\d{2}:\d{2})(?:\.\d+)?\]\s+\[(\w+)\s*\]\s+(.*)$", RegexOptions.Compiled);
         private const int MaxRing = 250;
         private const long MaxFileBytes = 1024 * 1024;
+
+        static AppLogger()
+        {
+            HydrateRecentFromDisk();
+        }
 
         public static string LogFilePath
         {
@@ -18,6 +25,42 @@ namespace YeLink
             {
                 Directory.CreateDirectory(AppMeta.LogDir);
                 return Path.Combine(AppMeta.LogDir, "yelink.log");
+            }
+        }
+
+        private static void HydrateRecentFromDisk()
+        {
+            try
+            {
+                string path = Path.Combine(AppMeta.LogDir, "yelink.log");
+                if (!File.Exists(path)) return;
+                string[] allLines = File.ReadAllLines(path, Encoding.UTF8);
+                int start = Math.Max(0, allLines.Length - 80);
+                lock (SyncLock)
+                {
+                    for (int i = start; i < allLines.Length; i++)
+                    {
+                        string raw = allLines[i];
+                        if (string.IsNullOrWhiteSpace(raw)) continue;
+                        Match m = LineRegex.Match(raw);
+                        if (m.Success)
+                        {
+                            Ring.Add(new LogEntry
+                            {
+                                Time = m.Groups[2].Value,
+                                Level = m.Groups[3].Value.Trim().ToUpperInvariant(),
+                                Message = m.Groups[4].Value.Trim()
+                            });
+                        }
+                    }
+                    if (Ring.Count > MaxRing)
+                    {
+                        Ring.RemoveRange(0, Ring.Count - MaxRing);
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 

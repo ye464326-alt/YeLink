@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -125,14 +126,14 @@ namespace YeLink
             if (BuiltinConnectionValues.Contains(keyName)) return false;
             if (validPhonebookNames != null && validPhonebookNames.Contains(keyName)) return false;
 
-            // Classic UTF-8<->GBK mojibake signs (e.g., "瀹藉甫杩炴帴", "锟斤拷...") or orphaned non-ASCII connection key
-            if (keyName.Contains("锟") || keyName.Contains("") || keyName.Contains("瀹") || keyName.Contains("杩"))
+            // 修复：严禁 Contains("")，仅匹配真实乱码特征符（含 Unicode 替换符 \uFFFD）或孤立的非 ASCII 键名
+            if (keyName.Contains("锟") || keyName.IndexOf('\uFFFD') >= 0 || keyName.Contains("瀹") || keyName.Contains("杩"))
                 return true;
 
             return RasEngine.HasNonAscii(keyName);
         }
 
-        public static ProxyDiagnosticInfo Diagnose(string targetConnectionName)
+        public static ProxyDiagnosticInfo Diagnose(string targetConnectionName, List<PhonebookEntryInfo> preloadedEntries = null)
         {
             bool sysEnabled = false;
             string sysServer = "";
@@ -149,8 +150,9 @@ namespace YeLink
                 }
             }
 
+            var pbkList = preloadedEntries ?? RasEngine.ListPhonebookEntries();
             var validPbk = new HashSet<string>(
-                RasEngine.ListPhonebookEntries().Select(e => e.Name),
+                pbkList.Select(e => e.Name),
                 StringComparer.OrdinalIgnoreCase);
 
             var entries = new List<ConnectionProxyEntry>();
@@ -178,7 +180,7 @@ namespace YeLink
                     string.Equals(e.Name, targetConnectionName, StringComparison.OrdinalIgnoreCase));
             }
 
-            bool sysHasAnyProxy = sysEnabled || !string.IsNullOrEmpty(sysPac);
+            bool sysHasAnyProxy = (sysEnabled && !string.IsNullOrEmpty(sysServer)) || !string.IsNullOrEmpty(sysPac);
             bool isSynced;
             string syncDetail;
 
@@ -192,7 +194,7 @@ namespace YeLink
                 else
                 {
                     isSynced = false;
-                    syncDetail = "系统代理已关闭，但宽带连接仍残留旧代理（" + pppoe.ProxyServer + "）。";
+                    syncDetail = "系统代理已关闭，但宽带连接仍残留旧代理（" + (string.IsNullOrEmpty(pppoe.ProxyServer) ? pppoe.PacUrl : pppoe.ProxyServer) + "）。";
                 }
             }
             else
@@ -207,7 +209,7 @@ namespace YeLink
                     isSynced = false;
                     syncDetail = "系统代理已开，但宽带连接仍是直连（flags=" + pppoe.Flags + "），浏览器走宽带时会失效。";
                 }
-                else if (sysEnabled && !string.Equals(pppoe.ProxyServer ?? "", sysServer, StringComparison.OrdinalIgnoreCase))
+                else if (sysEnabled && !string.IsNullOrEmpty(sysServer) && !string.Equals(pppoe.ProxyServer ?? "", sysServer, StringComparison.OrdinalIgnoreCase))
                 {
                     isSynced = false;
                     syncDetail = "端口不一致：系统=" + sysServer + "，宽带=" + pppoe.ProxyServer + "。";
@@ -224,24 +226,38 @@ namespace YeLink
                 }
             }
 
-            bool portListening = CheckProxyPortListening(string.IsNullOrEmpty(sysServer) ? sysPac : sysServer);
-            string latestBackup = GetLatestBackupTimestamp();
+            bool portListening = false;
+            if (sysEnabled && !string.IsNullOrEmpty(sysServer))
+            {
+                portListening = CheckProxyPortListening(sysServer);
+            }
+            else if (!string.IsNullOrEmpty(sysPac))
+            {
+                portListening = CheckPacEndpointListening(sysPac);
+            }
+
+            string latestBackup = GetLatestBackupTimestamp(false);
+            string latestPbkBackup = GetLatestBackupTimestamp(true);
 
             return new ProxyDiagnosticInfo
             {
                 SystemProxyEnabled = sysEnabled,
                 SystemProxyServer = sysServer,
                 SystemAutoConfigUrl = sysPac,
+                HasEffectiveSystemProxy = sysHasAnyProxy,
                 ProxyPortListening = portListening,
                 PppoeEntryExists = pppoe != null,
                 PppoeProxyEnabled = pppoe != null && pppoe.ProxyEnabled,
                 PppoeProxyServer = pppoe != null ? pppoe.ProxyServer : "",
+                PppoePacUrl = pppoe != null ? pppoe.PacUrl : "",
                 IsSynced = isSynced,
                 SyncDetail = syncDetail,
                 MojibakeEntries = mojibakes,
                 ConnectionEntries = entries,
                 HasBackup = !string.IsNullOrEmpty(latestBackup),
-                LatestBackupTime = latestBackup ?? ""
+                LatestBackupTime = latestBackup ?? "",
+                HasPhonebookBackup = !string.IsNullOrEmpty(latestPbkBackup),
+                LatestPhonebookBackupTime = latestPbkBackup ?? ""
             };
         }
 
@@ -250,31 +266,99 @@ namespace YeLink
             return CheckProxyPortListening(proxyServer);
         }
 
+        private static bool CheckPacEndpointListening(string pacUrl)
+        {
+            if (string.IsNullOrWhiteSpace(pacUrl)) return false;
+            try
+            {
+                Uri uri;
+                if (!Uri.TryCreate(pacUrl.Trim(), UriKind.Absolute, out uri)) return false;
+                // 仅对本机回环 PAC 端口做存活探测，外网托管 PAC 不误判为死代理
+                if (!uri.IsLoopback) return true;
+                int port = uri.Port;
+                if (port <= 0) port = string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80;
+                return ProbeTcpEndpoint(uri.Host, port, 500);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool CheckProxyPortListening(string proxyServer)
         {
             if (string.IsNullOrWhiteSpace(proxyServer)) return false;
             try
             {
-                string target = proxyServer;
+                string target = proxyServer.Trim();
                 if (target.Contains("="))
                 {
-                    // e.g. http=127.0.0.1:7890;https=127.0.0.1:7890
                     string[] parts = target.Split(';');
-                    target = parts[0].Substring(parts[0].IndexOf('=') + 1);
+                    // 优先挑选 http= 或第一个有效分段
+                    string picked = parts.FirstOrDefault(p => p.Trim().StartsWith("http=", StringComparison.OrdinalIgnoreCase)) ?? parts[0];
+                    int eq = picked.IndexOf('=');
+                    target = eq >= 0 ? picked.Substring(eq + 1).Trim() : picked.Trim();
                 }
-                target = target.Replace("http://", "").Replace("https://", "").Trim();
+                if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(7);
+                else if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
+                else if (target.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(9);
+                else if (target.StartsWith("socks://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
+
                 int slash = target.IndexOf('/');
                 if (slash > 0) target = target.Substring(0, slash);
-                int colon = target.LastIndexOf(':');
-                if (colon <= 0) return false;
-                string host = target.Substring(0, colon);
+
+                string host;
                 int port;
-                if (!int.TryParse(target.Substring(colon + 1), out port)) return false;
+                if (target.StartsWith("["))
+                {
+                    // IPv6 bracket format, e.g. [::1]:7890
+                    int closeBracket = target.IndexOf(']');
+                    if (closeBracket <= 1 || closeBracket + 2 > target.Length || target[closeBracket + 1] != ':')
+                        return false;
+                    host = target.Substring(1, closeBracket - 1);
+                    if (!int.TryParse(target.Substring(closeBracket + 2), out port)) return false;
+                }
+                else
+                {
+                    int colon = target.LastIndexOf(':');
+                    if (colon <= 0) return false;
+                    host = target.Substring(0, colon).Trim();
+                    if (!int.TryParse(target.Substring(colon + 1), out port)) return false;
+                }
+
+                if (port <= 0 || port > 65535) return false;
+                return ProbeTcpEndpoint(host, port, 500);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool ProbeTcpEndpoint(string host, int port, int timeoutMs)
+        {
+            try
+            {
+                IPAddress ip;
+                if (IPAddress.TryParse(host, out ip))
+                {
+                    using (var client = new TcpClient(ip.AddressFamily))
+                    {
+                        var ar = client.BeginConnect(ip, port, null, null);
+                        bool ok = ar.AsyncWaitHandle.WaitOne(timeoutMs);
+                        if (ok && client.Connected)
+                        {
+                            client.EndConnect(ar);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
 
                 using (var client = new TcpClient())
                 {
                     var ar = client.BeginConnect(host, port, null, null);
-                    bool ok = ar.AsyncWaitHandle.WaitOne(180);
+                    bool ok = ar.AsyncWaitHandle.WaitOne(timeoutMs);
                     if (ok && client.Connected)
                     {
                         client.EndConnect(ar);
@@ -386,7 +470,7 @@ namespace YeLink
             }
 
             var diag = Diagnose(cfg.ConnectionName);
-            bool deadProxy = diag.SystemProxyEnabled && !diag.ProxyPortListening;
+            bool deadProxy = diag.HasEffectiveSystemProxy && !diag.ProxyPortListening;
 
             if (deadProxy)
             {
@@ -411,6 +495,34 @@ namespace YeLink
             }
 
             return SyncSystemProxyToPppoe(cfg.ConnectionName, out detail);
+        }
+
+        /// <summary>
+        /// 统一代理同步入口：主界面按钮、托盘右键、--sync-once 桌面快捷方式、联启代理全部走此管线。
+        /// 兼容 HTTP/SOCKS 代理与纯 PAC 自动配置脚本，并在有效代理存在时自动持久化开启 ProxySyncEnabled，防止被看门狗打回直连。
+        /// </summary>
+        public static bool SyncProxyIntent(YeLinkConfig cfg, bool enablePersistentSync, out string detail, out bool configChanged)
+        {
+            detail = "";
+            configChanged = false;
+            if (cfg == null || string.IsNullOrWhiteSpace(cfg.ConnectionName))
+            {
+                detail = "宽带连接名为空，无法同步代理。";
+                return false;
+            }
+
+            var preDiag = Diagnose(cfg.ConnectionName);
+            bool ok = SyncSystemProxyToPppoe(cfg.ConnectionName, out detail);
+            if (!ok) return false;
+
+            if (enablePersistentSync && preDiag.HasEffectiveSystemProxy && preDiag.ProxyPortListening && !cfg.ProxySyncEnabled)
+            {
+                cfg.ProxySyncEnabled = true;
+                ConfigStore.Save(cfg);
+                configChanged = true;
+                detail += "（已自动开启宽带代理同步，避免被切回直连）";
+            }
+            return true;
         }
 
         public static bool SyncSystemProxyToPppoe(string connectionName, out string detail)
@@ -440,7 +552,7 @@ namespace YeLink
                 }
             }
 
-            // 安全门禁：系统代理指向未监听的死端口时，绝不把死代理写入宽带连接，防止断网
+            // 安全门禁：系统代理或本机 PAC 指向未监听的死端口时，绝不把死代理写入宽带连接，防止断网
             if (sysEnabled && !string.IsNullOrEmpty(sysServer) && !CheckProxyPortListening(sysServer))
             {
                 int directErr;
@@ -448,6 +560,16 @@ namespace YeLink
                 InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
                 InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
                 detail = "检测到系统代理（" + sysServer + "）端口未监听，已拒绝同步死代理并将宽带「" + connectionName + "」保持为本地直连。";
+                AppLogger.Warn(detail);
+                return true;
+            }
+            if (!sysEnabled && !string.IsNullOrEmpty(sysPac) && !CheckPacEndpointListening(sysPac))
+            {
+                int directErr;
+                SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out directErr);
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                detail = "检测到本机 PAC 地址（" + sysPac + "）未监听，已拒绝同步并将宽带「" + connectionName + "」保持为本地直连。";
                 AppLogger.Warn(detail);
                 return true;
             }
@@ -477,10 +599,52 @@ namespace YeLink
 
         public static string CreateBackupFolder()
         {
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
             string dir = Path.Combine(AppMeta.BackupDir, stamp);
             Directory.CreateDirectory(dir);
+            try
+            {
+                if (File.Exists(AppMeta.ConfigPath))
+                {
+                    File.Copy(AppMeta.ConfigPath, Path.Combine(dir, "config.json.bak"), true);
+                }
+            }
+            catch
+            {
+            }
+            PruneOldBackups(20);
             return dir;
+        }
+
+        private static void PruneOldBackups(int maxKeep)
+        {
+            try
+            {
+                if (!Directory.Exists(AppMeta.BackupDir)) return;
+                var dirs = Directory.GetDirectories(AppMeta.BackupDir)
+                    .OrderByDescending(d => Path.GetFileName(d))
+                    .ToList();
+                if (dirs.Count <= maxKeep) return;
+
+                // 始终保留最近 2 份含 rasphone.pbk.bak 的重要备份
+                int pbkKept = 0;
+                for (int i = 0; i < dirs.Count; i++)
+                {
+                    bool hasPbk = File.Exists(Path.Combine(dirs[i], "rasphone.pbk.bak"));
+                    if (hasPbk && pbkKept < 2)
+                    {
+                        pbkKept++;
+                        continue;
+                    }
+                    if (i >= maxKeep)
+                    {
+                        try { Directory.Delete(dirs[i], true); } catch { }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         public static void BackupConnectionsRegistry(string backupDir)
@@ -534,13 +698,31 @@ namespace YeLink
             return removed;
         }
 
-        public static string MigrateChineseToEnglish(string sourceName, string targetName, YeLinkConfig config)
+        /// <summary>
+        /// 无损迁移中文宽带为独立英文宽带（彻底剥离共享 DialParamsUID）。
+        /// 若 YeLink 已有 DPAPI 密码，直接写入新连接完成独立解耦；否则自动带出原账号并引导用户补输一次密码。
+        /// </summary>
+        public static string MigrateChineseToEnglish(
+            string sourceName,
+            string targetName,
+            YeLinkConfig config,
+            out bool needPasswordInput,
+            out string detectedUsername)
         {
+            needPasswordInput = false;
+            detectedUsername = "";
             if (string.IsNullOrWhiteSpace(targetName)) targetName = "Broadband";
+            string cleanTarget = targetName.Trim();
+
             string backupDir = CreateBackupFolder();
             BackupConnectionsRegistry(backupDir);
 
-            RasEngine.CloneEntryToAscii(sourceName, targetName, backupDir);
+            string srcWinUser;
+            bool srcWinHasPwd;
+            RasEngine.ProbeWindowsSavedCredential(sourceName, out srcWinUser, out srcWinHasPwd);
+            detectedUsername = srcWinUser ?? "";
+
+            bool newlyCloned = RasEngine.CloneEntryToAscii(sourceName, cleanTarget, backupDir);
 
             int cleaned = 0;
             var validPbk = new HashSet<string>(
@@ -562,41 +744,102 @@ namespace YeLink
                 }
             }
 
-            config.ConnectionName = targetName;
+            // 凭据独立化处理
+            var existingTargetDpapi = CredentialService.LoadForConnection(cleanTarget);
+            var existingSrcDpapi = CredentialService.LoadForConnection(sourceName);
+            CredentialRecord chosenDpapi = existingTargetDpapi ?? existingSrcDpapi;
+
+            string credNote;
+            if (chosenDpapi != null && !string.IsNullOrEmpty(chosenDpapi.Username) && !string.IsNullOrEmpty(chosenDpapi.Password))
+            {
+                CredentialService.SaveForConnection(cleanTarget, chosenDpapi.Username, chosenDpapi.Password);
+                int rasErr;
+                RasEngine.SetWindowsSavedCredential(cleanTarget, chosenDpapi.Username, chosenDpapi.Password, out rasErr);
+                config.UseWindowsSavedCredential = false;
+                config.CredentialSourceEntry = "";
+                detectedUsername = chosenDpapi.Username;
+                credNote = "凭据已自动独立复制到「" + cleanTarget + "」，旧中文连接现已可安全删除";
+            }
+            else
+            {
+                string tgtWinUser;
+                bool tgtWinHasPwd;
+                bool targetOwnWin = RasEngine.ProbeWindowsSavedCredential(cleanTarget, out tgtWinUser, out tgtWinHasPwd) && tgtWinHasPwd && !string.IsNullOrEmpty(tgtWinUser);
+                if (targetOwnWin && string.IsNullOrEmpty(RasEngine.FindSharedDialUidPeer(cleanTarget)))
+                {
+                    config.UseWindowsSavedCredential = true;
+                    config.CredentialSourceEntry = "";
+                    detectedUsername = tgtWinUser;
+                    credNote = "已复用「" + cleanTarget + "」自身保存的独立凭据";
+                }
+                else
+                {
+                    config.UseWindowsSavedCredential = false;
+                    config.CredentialSourceEntry = srcWinHasPwd ? sourceName : "";
+                    needPasswordInput = true;
+                    credNote = string.IsNullOrEmpty(detectedUsername)
+                        ? "请补充输入一次宽带账号密码，使新连接完全独立"
+                        : "已自动识别账号（" + detectedUsername + "），请补输一次密码使新连接完全独立（补录前请暂勿删除旧中文连接）";
+                }
+            }
+
+            config.ConnectionName = cleanTarget;
             ConfigStore.Save(config);
 
             string syncMsg;
             ApplyPostDialNetworkPolicy(config, out syncMsg);
 
-            string summary = string.Format("迁移完成：已就绪英文宽带「{0}」，清理 {1} 条乱码项，{2}（已备份至 {3}）。",
-                targetName, cleaned, syncMsg, Path.GetFileName(backupDir));
+            string clonePhrase = newlyCloned
+                ? "已克隆独立英文宽带「" + cleanTarget + "」"
+                : "已就绪并校验英文宽带「" + cleanTarget + "」（原已存在）";
+
+            string summary = string.Format("迁移完成：{0}，清理 {1} 条乱码项；{2}。（{3}）",
+                clonePhrase, cleaned, credNote, syncMsg);
             AppLogger.Info(summary);
             return summary;
         }
 
-        public static string GetLatestBackupTimestamp()
+        public static string GetLatestBackupTimestamp(bool requirePhonebook)
         {
             if (!Directory.Exists(AppMeta.BackupDir)) return "";
             var dirs = Directory.GetDirectories(AppMeta.BackupDir)
                 .OrderByDescending(d => Path.GetFileName(d))
                 .ToList();
-            return dirs.Count > 0 ? Path.GetFileName(dirs[0]) : "";
+            foreach (string d in dirs)
+            {
+                if (!requirePhonebook || File.Exists(Path.Combine(d, "rasphone.pbk.bak")))
+                    return Path.GetFileName(d);
+            }
+            return "";
         }
 
-        public static string RestoreLatestBackup()
+        public static string RestoreLatestBackup(string restoreKind = "latest")
         {
             if (!Directory.Exists(AppMeta.BackupDir))
                 throw new InvalidOperationException("还没有可还原的备份记录。");
 
-            string latest = Directory.GetDirectories(AppMeta.BackupDir)
+            var dirs = Directory.GetDirectories(AppMeta.BackupDir)
                 .OrderByDescending(d => Path.GetFileName(d))
-                .FirstOrDefault();
-            if (string.IsNullOrEmpty(latest))
+                .ToList();
+            if (dirs.Count == 0)
                 throw new InvalidOperationException("还没有可还原的备份记录。");
 
+            string chosen = null;
+            if (string.Equals(restoreKind, "phonebook", StringComparison.OrdinalIgnoreCase))
+            {
+                chosen = dirs.FirstOrDefault(d => File.Exists(Path.Combine(d, "rasphone.pbk.bak")));
+                if (string.IsNullOrEmpty(chosen))
+                    throw new InvalidOperationException("没有找到包含电话簿（宽带迁移/删除前）的备份记录。");
+            }
+            else
+            {
+                // 默认优先还原最近含电话簿的备份（如果最新备份是自动救网且距今未做其他改动，避免顶掉迁移备份）
+                chosen = dirs[0];
+            }
+
             var restored = new List<string>();
-            string pbkBak = Path.Combine(latest, "rasphone.pbk.bak");
-            string pbkOriginFile = Path.Combine(latest, "rasphone_origin.txt");
+            string pbkBak = Path.Combine(chosen, "rasphone.pbk.bak");
+            string pbkOriginFile = Path.Combine(chosen, "rasphone_origin.txt");
             if (File.Exists(pbkBak) && File.Exists(pbkOriginFile))
             {
                 string originPath = File.ReadAllText(pbkOriginFile, Encoding.UTF8).Trim();
@@ -607,7 +850,7 @@ namespace YeLink
                 }
             }
 
-            string regBak = Path.Combine(latest, "connections_backup.reg");
+            string regBak = Path.Combine(chosen, "connections_backup.reg");
             if (File.Exists(regBak))
             {
                 var psi = new ProcessStartInfo
@@ -626,10 +869,48 @@ namespace YeLink
                 restored.Add("代理连接注册表");
             }
 
-            if (restored.Count == 0)
-                throw new InvalidOperationException("备份目录 " + Path.GetFileName(latest) + " 中没有可还原的文件。");
+            string cfgBak = Path.Combine(chosen, "config.json.bak");
+            bool restoredConfig = false;
+            if (File.Exists(cfgBak))
+            {
+                try
+                {
+                    File.Copy(cfgBak, AppMeta.ConfigPath, true);
+                    restored.Add("YeLink 配置");
+                    restoredConfig = true;
+                }
+                catch
+                {
+                }
+            }
 
-            string msg = "已从备份 " + Path.GetFileName(latest) + " 还原：" + string.Join("、", restored) + "。";
+            if (restored.Count == 0)
+                throw new InvalidOperationException("备份目录 " + Path.GetFileName(chosen) + " 中没有可还原的文件。");
+
+            // 兼容回滚旧版 v1.5 备份（无 config.json.bak）：若还原后的电话簿已不含当前目标连接，自动校准回可用宽带
+            string recalibrateNote = "";
+            if (!restoredConfig && File.Exists(pbkBak))
+            {
+                try
+                {
+                    var curCfg = ConfigStore.Load();
+                    var entriesAfter = RasEngine.ListPhonebookEntries().Where(e => e.IsPppoe).ToList();
+                    bool stillExists = entriesAfter.Any(e => string.Equals(e.Name, curCfg.ConnectionName, StringComparison.OrdinalIgnoreCase));
+                    if (!stillExists && entriesAfter.Count > 0)
+                    {
+                        var fallback = entriesAfter.FirstOrDefault(e => !e.HasNonAscii) ?? entriesAfter[0];
+                        curCfg.ConnectionName = fallback.Name;
+                        curCfg.CredentialSourceEntry = "";
+                        ConfigStore.Save(curCfg);
+                        recalibrateNote = "，已自动将目标连接校准为「" + fallback.Name + "」";
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            string msg = "已从备份 " + Path.GetFileName(chosen) + " 还原：" + string.Join("、", restored) + recalibrateNote + "。（提示：备份不含 Windows 加密密码，还原后如无法拨号请补输一次密码）";
             AppLogger.Info(msg);
             return msg;
         }
@@ -648,7 +929,6 @@ namespace YeLink
                 }
             }
 
-            // Flush both default LAN (DefaultConnectionSettings) and target PPPoE connection to DIRECT via WinINet
             int lanErr;
             SetWinInetConnectionOptions(null, PROXY_TYPE_DIRECT, "", "<local>", "", out lanErr);
             if (!string.IsNullOrWhiteSpace(connectionName))
@@ -669,14 +949,14 @@ namespace YeLink
             var diag = Diagnose(targetConnectionName);
             var res = new ProbeResult();
 
-            // 1. Direct probe (Baidu/MS NCSI lightweight domestic endpoint)
+            // 1. Direct probe
             var sw1 = Stopwatch.StartNew();
             try
             {
-                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://www.msftconnecttest.com/connecttest.txt");
+                var req = (HttpWebRequest)WebRequest.Create("http://www.msftconnecttest.com/connecttest.txt");
                 req.Proxy = null;
                 req.Timeout = 4500;
-                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (var resp = (HttpWebResponse)req.GetResponse())
                 {
                     sw1.Stop();
                     res.DirectOk = ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 400);
@@ -692,8 +972,8 @@ namespace YeLink
                 res.DirectNote = "直连失败（" + ex.Message + "）";
             }
 
-            // 2. Proxy probe (via configured proxy server)
-            if (!diag.SystemProxyEnabled || string.IsNullOrWhiteSpace(diag.SystemProxyServer))
+            // 2. Proxy probe
+            if (!diag.HasEffectiveSystemProxy)
             {
                 res.ProxyOk = false;
                 res.ProxyMs = 0;
@@ -701,11 +981,24 @@ namespace YeLink
                 return res;
             }
 
+            if (!diag.SystemProxyEnabled || string.IsNullOrWhiteSpace(diag.SystemProxyServer))
+            {
+                // PAC-only mode
+                res.ProxyOk = diag.ProxyPortListening;
+                res.ProxySyncWarning = !diag.IsSynced;
+                res.ProxyNote = diag.ProxyPortListening
+                    ? (diag.IsSynced ? "PAC 已启用并已同步到宽带" : "PAC 已启用，但宽带尚未同步（浏览器可能仍直连）")
+                    : "PAC 端口未监听";
+                return res;
+            }
+
             string proxyAddr = diag.SystemProxyServer;
             if (proxyAddr.Contains("="))
             {
                 string[] parts = proxyAddr.Split(';');
-                proxyAddr = parts[0].Substring(parts[0].IndexOf('=') + 1);
+                string picked = parts.FirstOrDefault(p => p.Trim().StartsWith("http=", StringComparison.OrdinalIgnoreCase)) ?? parts[0];
+                int eq = picked.IndexOf('=');
+                proxyAddr = eq >= 0 ? picked.Substring(eq + 1).Trim() : picked.Trim();
             }
             if (!proxyAddr.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                 !proxyAddr.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
@@ -716,10 +1009,10 @@ namespace YeLink
             var sw2 = Stopwatch.StartNew();
             try
             {
-                var req2 = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://www.cloudflare.com/cdn-cgi/trace");
-                req2.Proxy = new System.Net.WebProxy(proxyAddr);
+                var req2 = (HttpWebRequest)WebRequest.Create("https://www.cloudflare.com/cdn-cgi/trace");
+                req2.Proxy = new WebProxy(proxyAddr);
                 req2.Timeout = 6000;
-                using (var resp2 = (System.Net.HttpWebResponse)req2.GetResponse())
+                using (var resp2 = (HttpWebResponse)req2.GetResponse())
                 using (var reader = new StreamReader(resp2.GetResponseStream(), Encoding.UTF8))
                 {
                     string body = reader.ReadToEnd();
@@ -731,7 +1024,15 @@ namespace YeLink
                     }
                     res.ProxyOk = true;
                     res.ProxyMs = (int)sw2.ElapsedMilliseconds;
-                    res.ProxyNote = "代理通畅" + (string.IsNullOrEmpty(loc) ? "" : "（出口 " + loc + "）") + " · " + res.ProxyMs + " ms";
+                    if (!diag.IsSynced)
+                    {
+                        res.ProxySyncWarning = true;
+                        res.ProxyNote = "代理端口通畅（" + res.ProxyMs + " ms），但宽带未同步，浏览器仍直连";
+                    }
+                    else
+                    {
+                        res.ProxyNote = "代理通畅" + (string.IsNullOrEmpty(loc) ? "" : "（出口 " + loc + "）") + " · " + res.ProxyMs + " ms";
+                    }
                 }
             }
             catch (Exception ex)

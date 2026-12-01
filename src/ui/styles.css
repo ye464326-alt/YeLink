@@ -587,6 +587,9 @@ html, body {
 
 /* Unified Material 3 Pill Buttons */
 .g-filled-btn, .g-tonal-btn, .g-outline-btn, .g-danger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 30px;
   padding: 0 13px;
   border-radius: 99px;
@@ -618,9 +621,65 @@ html, body {
 }
 .g-cred-inputs {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr auto auto;
   gap: 8px;
   align-items: center;
+}
+.g-cred-tip {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.g-inline-create {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+}
+.g-legacy-panel {
+  padding: 9px 18px 11px 65px;
+  background: var(--well);
+  border-bottom: 1px solid var(--border);
+}
+.g-legacy-head {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+.g-legacy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.g-legacy-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+.g-legacy-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.g-legacy-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.g-btn-xs {
+  height: 25px;
+  padding: 0 10px;
+  font-size: 11.5px;
 }
 
 /* Material 3 Switches */
@@ -674,7 +733,7 @@ html, body {
 .g-adv-left { display: flex; align-items: center; gap: 9px; }
 .g-adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .g-row-actions { gap: 8px; padding: 11px 18px; }
-.g-row-actions .g-danger-btn { margin-left: auto; }
+.g-row-actions > :last-child { margin-left: auto; }
 .delay-inline { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
 
 .inline-tools { display: flex; align-items: center; gap: 12px; }

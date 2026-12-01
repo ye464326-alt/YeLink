@@ -6,27 +6,128 @@ using System.Text;
 
 namespace YeLink
 {
+    public class AutostartStatus
+    {
+        public bool Installed { get; set; }
+        public string Detail { get; set; }
+        public bool PathMismatch { get; set; }
+        public string CommandPath { get; set; }
+        public string ConflictingDialer { get; set; }
+    }
+
     public static class AutostartService
     {
+        private static readonly object CacheLock = new object();
+        private static DateTime _cacheExpires = DateTime.MinValue;
+        private static AutostartStatus _cachedStatus;
+
+        public static void InvalidateCache()
+        {
+            lock (CacheLock)
+            {
+                _cacheExpires = DateTime.MinValue;
+                _cachedStatus = null;
+            }
+        }
+
+        /// <summary>
+        /// 带 30 秒短期缓存的状态查询，避免前端每 5 秒刷新时反复拉起 schtasks.exe 子进程。
+        /// </summary>
+        public static AutostartStatus GetStatusCached(string currentExePath, bool forceRefresh = false)
+        {
+            lock (CacheLock)
+            {
+                if (!forceRefresh && _cachedStatus != null && DateTime.Now < _cacheExpires)
+                {
+                    return _cachedStatus;
+                }
+            }
+
+            bool installed;
+            string detail;
+            bool pathMismatch;
+            string cmdPath;
+            Inspect(currentExePath, out installed, out detail, out pathMismatch, out cmdPath);
+            string conflict = DetectConflictingDialer();
+
+            var st = new AutostartStatus
+            {
+                Installed = installed,
+                Detail = detail,
+                PathMismatch = pathMismatch,
+                CommandPath = cmdPath,
+                ConflictingDialer = conflict
+            };
+
+            lock (CacheLock)
+            {
+                _cachedStatus = st;
+                _cacheExpires = DateTime.Now.AddSeconds(30);
+            }
+            return st;
+        }
+
         public static bool IsInstalled(out string detail)
         {
+            bool installed;
+            bool mismatch;
+            string cmd;
+            Inspect(null, out installed, out detail, out mismatch, out cmd);
+            return installed;
+        }
+
+        public static void Inspect(string currentExePath, out bool installed, out string detail, out bool pathMismatch, out string commandPath)
+        {
+            installed = false;
             detail = "未开启开机自启";
+            pathMismatch = false;
+            commandPath = "";
+
             string xml = RunSchtasks("/Query /TN \"" + AppMeta.TaskName + "\" /XML");
-            if (string.IsNullOrEmpty(xml)) return false;
+            if (string.IsNullOrEmpty(xml)) return;
 
             string delay = ExtractTag(xml, "Delay");
             string enabled = ExtractTag(xml, "Enabled");
             string args = ExtractTag(xml, "Arguments");
+            string rawCmd = ExtractTag(xml, "Command");
+            commandPath = (rawCmd ?? "").Trim().Trim('"');
+
             if (string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase))
             {
                 detail = "计划任务已禁用";
-                return false;
+                return;
             }
+
+            installed = true;
+            if (!string.IsNullOrWhiteSpace(currentExePath))
+            {
+                try
+                {
+                    string curFull = Path.GetFullPath(currentExePath);
+                    bool exists = !string.IsNullOrEmpty(commandPath) && File.Exists(commandPath);
+                    string cmdFull = !string.IsNullOrEmpty(commandPath) ? Path.GetFullPath(commandPath) : "";
+                    if (!exists || !string.Equals(cmdFull, curFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        pathMismatch = true;
+                    }
+                }
+                catch
+                {
+                    pathMismatch = true;
+                }
+            }
+
             string modeLabel = (args ?? "").IndexOf("--boot-once", StringComparison.OrdinalIgnoreCase) >= 0
                 ? "开机拨完即退（不挂托盘）"
                 : "开机进托盘常驻守护";
-            detail = modeLabel + "（延迟 " + (string.IsNullOrEmpty(delay) ? "0s" : delay) + "）";
-            return true;
+            if (pathMismatch)
+            {
+                detail = "程序路径已变动，开机自启需更新";
+            }
+            else
+            {
+                detail = modeLabel + "（延迟 " + (string.IsNullOrEmpty(delay) ? "0s" : delay) + "）";
+            }
         }
 
         public static string DetectConflictingDialer()
@@ -37,7 +138,7 @@ namespace YeLink
                 string enabled = ExtractTag(xml, "Enabled");
                 if (!string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase))
                 {
-                    return "检测到本机仍在启用宽途计划任务（AutoDialer-Broadband），启用 YeLink 开机自启前建议先停掉旧任务，避免双程序同时抢拨。";
+                    return "检测到本机仍在启用旧版拨号计划任务（AutoDialer-Broadband），启用 YeLink 开机自启前建议先停掉旧任务，避免双程序同时抢拨。";
                 }
             }
             return "";
@@ -96,6 +197,7 @@ namespace YeLink
                 string err;
                 int code = RunSchtasksFull("/Create /TN \"" + AppMeta.TaskName + "\" /XML \"" + tmpXml + "\" /F", out err);
                 if (code != 0) throw new InvalidOperationException("创建开机自启任务失败：" + err);
+                InvalidateCache();
                 AppLogger.Info("已配置开机自启任务 " + AppMeta.TaskName + "（模式=" + bootArg + "，延迟 " + delaySeconds + " 秒）。");
             }
             finally
@@ -108,7 +210,65 @@ namespace YeLink
         {
             string err;
             RunSchtasksFull("/Delete /TN \"" + AppMeta.TaskName + "\" /F", out err);
+            InvalidateCache();
             AppLogger.Info("已取消开机自启任务 " + AppMeta.TaskName + "。");
+        }
+
+        /// <summary>
+        /// 新版启动时自动修复指向旧目录/已删目录的开机计划任务与桌面快捷方式，防止多版本并存时旧版在后台偷偷拉起。
+        /// </summary>
+        public static bool AutoRepairStaleBindings(string currentExePath, YeLinkConfig cfg)
+        {
+            bool repairedAny = false;
+            if (string.IsNullOrWhiteSpace(currentExePath) || cfg == null) return false;
+
+            try
+            {
+                bool installed;
+                string detail;
+                bool pathMismatch;
+                string cmdPath;
+                Inspect(currentExePath, out installed, out detail, out pathMismatch, out cmdPath);
+                if (installed && pathMismatch)
+                {
+                    Install(currentExePath, cfg.AutostartDelaySeconds, cfg.BootMode);
+                    AppLogger.Info("检测到开机自启仍指向旧路径（" + cmdPath + "），已自动更新为当前程序路径。");
+                    repairedAny = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("自动更新开机自启旧路径失败：" + ex.Message);
+            }
+
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string lnkPath = Path.Combine(desktop, "YeLink 同步代理.lnk");
+                if (File.Exists(lnkPath))
+                {
+                    Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                    object shell = Activator.CreateInstance(shellType);
+                    object shortcut = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                    Type scType = shortcut.GetType();
+                    string oldTarget = scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, shortcut, null) as string;
+                    string curFull = Path.GetFullPath(currentExePath);
+                    string oldFull = string.IsNullOrWhiteSpace(oldTarget) ? "" : Path.GetFullPath(oldTarget);
+                    if (!string.Equals(curFull, oldFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { currentExePath });
+                        scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(currentExePath) });
+                        scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+                        AppLogger.Info("检测到桌面快捷方式「YeLink 同步代理」指向旧路径（" + oldTarget + "），已自动更新为当前版本。");
+                        repairedAny = true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return repairedAny;
         }
 
         private static string RunSchtasks(string args)

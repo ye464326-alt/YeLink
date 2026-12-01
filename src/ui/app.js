@@ -6,6 +6,10 @@
   let toastTimer = null;
   let formHydrated = false;
   let previewTheme = "light";
+  const selectSignatures = new WeakMap();
+  let lastLogsSig = "";
+  let lastConnTableSig = "";
+  let lastLegacySig = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -15,7 +19,7 @@
     el.textContent = text;
     el.className = "toast show" + (isError ? " err" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = "toast"; }, 3000);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, 3600);
   }
 
   function callHost(action, payload) {
@@ -58,6 +62,9 @@
         renderAll();
       }
       if (resp.message) showToast(resp.message, !resp.ok);
+      if (resp.ok && resp.needPasswordUser !== undefined && resp.needPasswordUser !== null && resp.needPasswordUser !== "") {
+        openCredentialEditor(resp.needPasswordUser, true);
+      }
       return resp;
     } finally {
       if (btn) btn.disabled = false;
@@ -73,6 +80,19 @@
     });
   }
 
+  function openCredentialEditor(prefillUser, focusPassword) {
+    switchTab("settings");
+    const f = $("dial-form");
+    f.style.display = "block";
+    $("btn-toggle-cred-edit").textContent = "收起";
+    if (prefillUser) $("inp-username").value = prefillUser;
+    $("inp-password").value = "";
+    setTimeout(() => {
+      if (focusPassword && $("inp-username").value.trim()) $("inp-password").focus();
+      else $("inp-username").focus();
+    }, 60);
+  }
+
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme === "dark" ? "dark" : "light");
   }
@@ -85,19 +105,58 @@
       .replace(/"/g, "&quot;");
   }
 
+  /**
+   * 流畅防打断下拉框同步：
+   * 1. 用户正在展开/聚焦下拉框时不重建 DOM
+   * 2. 选项集合未变化时不重写 innerHTML
+   * 3. 后端绑定值缺失时显式渲染“已缺失/未插入”项，杜绝“显示值 ≠ 生效值”
+   */
+  function syncSelectOptions(selectEl, options, desiredValue, missingLabelFn) {
+    if (!selectEl) return;
+    const isFocused = document.activeElement === selectEl;
+    const list = options.slice();
+    if (desiredValue && !list.some((o) => o.value === desiredValue)) {
+      list.unshift({
+        value: desiredValue,
+        label: missingLabelFn ? missingLabelFn(desiredValue) : (desiredValue + "（已缺失）")
+      });
+    }
+    const sig = list.map((o) => o.value + "\u0001" + o.label).join("\u0002");
+    if (!isFocused && selectSignatures.get(selectEl) !== sig) {
+      const prevVal = selectEl.value;
+      selectEl.innerHTML = "";
+      list.forEach((o) => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = o.label;
+        selectEl.appendChild(opt);
+      });
+      selectSignatures.set(selectEl, sig);
+      if (desiredValue !== undefined && desiredValue !== null) {
+        selectEl.value = desiredValue;
+      } else if (prevVal && list.some((o) => o.value === prevVal)) {
+        selectEl.value = prevVal;
+      }
+    } else if (!isFocused && desiredValue !== undefined && desiredValue !== null && selectEl.value !== desiredValue) {
+      selectEl.value = desiredValue;
+    }
+  }
+
   function renderAll() {
     if (!snapshot) return;
     const s = snapshot;
     const cfg = s.config || {};
     applyTheme(cfg.theme);
-    $("brand-version").textContent = "v" + (s.version || "1.5");
+    $("brand-version").textContent = "v" + (s.version || "1.6");
 
+    const px = s.proxyDiag || {};
     const proxySyncOn = !!cfg.proxySyncEnabled;
-    const deadProxy = s.proxyDiag.systemProxyEnabled && !s.proxyDiag.proxyPortListening;
-    const directResidual = !proxySyncOn && !!s.proxyDiag.pppoeProxyEnabled;
+    const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
+    const deadProxy = hasSysProxy && !px.proxyPortListening;
+    const directResidual = !proxySyncOn && !!px.pppoeProxyEnabled;
     const hasProxyIssue = deadProxy || directResidual || (proxySyncOn && (
-      !s.proxyDiag.isSynced ||
-      (s.proxyDiag.mojibakeEntries && s.proxyDiag.mojibakeEntries.length > 0) ||
+      !px.isSynced ||
+      (px.mojibakeEntries && px.mojibakeEntries.length > 0) ||
       (s.chineseEntries && s.chineseEntries.includes(cfg.connectionName))
     ));
     $("dot-tab-proxy").className = "seg-dot " + (deadProxy ? "error" : hasProxyIssue ? "warn" : "");
@@ -112,16 +171,19 @@
     const ras = s.rasStatus;
     const px = s.proxyDiag;
     const proxySyncOn = !!cfg.proxySyncEnabled;
-    const deadProxy = px.systemProxyEnabled && !px.proxyPortListening;
+    const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
+    const deadProxy = hasSysProxy && !px.proxyPortListening;
     const directResidual = !proxySyncOn && !!px.pppoeProxyEnabled;
+    const sysProxyLabel = px.systemProxyEnabled
+      ? (px.systemProxyServer || "系统代理")
+      : (px.systemAutoConfigUrl ? "PAC 脚本" : "直连");
 
-    // Auto-hiding 3-step onboarding bar
-    const hasPppoeEntry = (s.phonebookEntries || []).some((e) => e.isPppoe !== false && e.name === cfg.connectionName);
+    // 3-step onboarding bar
     const step1Done = proxySyncOn
-      ? (!!cfg.connectionName && !(s.chineseEntries && s.chineseEntries.includes(cfg.connectionName)))
-      : (!!cfg.connectionName && hasPppoeEntry);
-    const step2Done = !!s.hasCredential;
-    const step3Done = !!s.autostartInstalled;
+      ? (!!cfg.connectionName && !!s.currentConnectionExists && !(s.chineseEntries && s.chineseEntries.includes(cfg.connectionName)))
+      : (!!cfg.connectionName && !!s.currentConnectionExists);
+    const step2Done = !!s.hasCredential && !s.credentialSourceMissing;
+    const step3Done = !!s.autostartInstalled && !s.autostartPathMismatch;
     const showOnboard = !(step1Done && step2Done && step3Done);
     $("onboard-bar").style.display = showOnboard ? "flex" : "none";
     $("step-1").textContent = proxySyncOn ? "1 英文宽带" : "1 宽带连接";
@@ -130,8 +192,7 @@
     $("step-3").className = "step-chip" + (step3Done ? " done" : "");
 
     // Optional proxy client launch button
-    const launchBtn = $("btn-launch-proxy");
-    launchBtn.style.display = cfg.proxyClientPath ? "inline-flex" : "none";
+    $("btn-launch-proxy").style.display = cfg.proxyClientPath ? "inline-flex" : "none";
 
     // Hero status
     const pill = $("home-status-pill");
@@ -150,9 +211,9 @@
       $("home-headline").textContent = "已连接 " + (cfg.connectionName || "Broadband");
       $("home-subline").textContent = (ras.ipv4 || "IPv4 就绪") + "  ·  " + (
         deadProxy
-          ? ("检测到失效代理 " + px.systemProxyServer)
+          ? ("检测到失效代理 " + sysProxyLabel)
           : (proxySyncOn
-            ? (px.systemProxyEnabled ? ("代理 " + px.systemProxyServer) : "代理同步（当前直连）")
+            ? (hasSysProxy ? ("代理 " + sysProxyLabel) : "代理同步（当前直连）")
             : "本地宽带直连")
       );
       masterBtn.className = "master-pill connected";
@@ -162,26 +223,31 @@
       pill.className = "status-chip error";
       $("home-status-badge").textContent = s.daemonState || "未连接";
       $("home-headline").textContent = "校园宽带未连接";
-      $("home-subline").textContent = "目标连接：" + (cfg.connectionName || "未配置") + "  ·  " + (s.hasCredential ? "凭据就绪" : "待配置账号");
+      const credShort = s.credentialSourceMissing
+        ? "凭据已失效"
+        : (s.hasCredential ? (s.credentialIndependent ? "独立凭据就绪" : "凭据待解耦") : "待配置账号");
+      $("home-subline").textContent = "目标连接：" + (cfg.connectionName || "未配置") + (s.currentConnectionExists ? "" : "（已缺失）") + "  ·  " + credShort;
       masterBtn.className = "master-pill";
       $("master-btn-text").textContent = "立即拨号";
       masterBtn.dataset.mode = "dial";
     }
 
-    // 3-Node Signal Cable
-    const upPhys = (s.adapters || []).find((a) => a.isPhysical && a.status === "Up" && (!cfg.physicalAdapterName || a.name === cfg.physicalAdapterName));
+    // 3-Node Signal Cable (与后端一致：未手动绑定网卡时仅认在线有线物理网卡)
+    const upPhys = cfg.physicalAdapterName
+      ? (s.adapters || []).find((a) => a.isPhysical && a.status === "Up" && a.name === cfg.physicalAdapterName)
+      : (s.adapters || []).find((a) => a.isPhysical && !a.isWifi && a.status === "Up");
     $("led-nic").className = "node-led " + (upPhys ? "ok" : "warn");
     $("node-nic-val").textContent = upPhys ? upPhys.name : (cfg.physicalAdapterName || "未插网线");
-    $("node-nic-sub").textContent = upPhys ? "物理网卡在线" : "等待网线就绪";
+    $("node-nic-sub").textContent = upPhys ? "有线网卡在线" : "等待网线就绪";
 
     $("led-pppoe").className = "node-led " + (ras.connected ? "ok" : "error");
     $("node-pppoe-val").textContent = cfg.connectionName || "未设置";
-    $("node-pppoe-sub").textContent = ras.connected ? (ras.ipv4 || "已连接") : ras.stateText;
+    $("node-pppoe-sub").textContent = ras.connected ? (ras.ipv4 || "已连接") : (!s.currentConnectionExists ? "连接已缺失" : ras.stateText);
 
     let thirdOk = false;
     if (deadProxy) {
       $("led-proxy").className = "node-led error";
-      $("node-proxy-val").textContent = px.systemProxyServer || "失效代理";
+      $("node-proxy-val").textContent = sysProxyLabel || "失效代理";
       $("node-proxy-sub").textContent = "端口未监听";
     } else if (!proxySyncOn) {
       thirdOk = !directResidual;
@@ -191,7 +257,7 @@
     } else {
       thirdOk = px.isSynced && (!px.mojibakeEntries || px.mojibakeEntries.length === 0);
       $("led-proxy").className = "node-led " + (!ras.connected ? "" : (thirdOk ? "ok" : "warn"));
-      $("node-proxy-val").textContent = px.systemProxyEnabled ? (px.systemProxyServer || "PAC") : "直连";
+      $("node-proxy-val").textContent = hasSysProxy ? sysProxyLabel : "直连";
       $("node-proxy-sub").textContent = px.isSynced ? "已同步" : "未同步到宽带";
     }
 
@@ -203,17 +269,25 @@
     $("mode-oneshot").classList.toggle("active", !isDaemon);
     $("mode-daemon").classList.toggle("active", isDaemon);
     $("home-chk-autostart").checked = !!s.autostartInstalled;
-    $("home-autostart-lbl").textContent = s.autostartInstalled ? ("延迟 " + (cfg.autostartDelaySeconds ?? 5) + "s") : "未开启";
+    $("home-autostart-lbl").textContent = s.autostartInstalled
+      ? (s.autostartPathMismatch ? "路径待修复" : ("延迟 " + (cfg.autostartDelaySeconds ?? 5) + "s"))
+      : "未开启";
 
     const credBtn = $("btn-home-cred-action");
-    if (s.credentialMode === "windows") {
-      $("home-cred-meta").textContent = "系统托管 · " + s.savedUsername;
-      credBtn.textContent = "管理账号";
-      credBtn.dataset.action = "gotoSettings";
+    if (s.credentialSourceMissing) {
+      $("home-cred-meta").textContent = "凭据已失效 · 需补输密码";
+      credBtn.textContent = "补录密码";
+      credBtn.dataset.action = "openCredEditor";
     } else if (s.credentialMode === "dpapi") {
-      $("home-cred-meta").textContent = "DPAPI 加密 · " + s.savedUsername;
+      $("home-cred-meta").textContent = "独立加密 · " + s.savedUsername;
       credBtn.textContent = "管理账号";
       credBtn.dataset.action = "gotoSettings";
+    } else if (s.credentialMode === "windows") {
+      $("home-cred-meta").textContent = s.credentialIndependent
+        ? ("系统独立凭据 · " + s.savedUsername)
+        : ("依赖「" + s.credentialSourceEntry + "」· 建议解耦");
+      credBtn.textContent = s.credentialIndependent ? "管理账号" : "立即解耦";
+      credBtn.dataset.action = s.credentialIndependent ? "gotoSettings" : "openCredEditor";
     } else if (s.windowsHasSavedCred) {
       $("home-cred-meta").textContent = "发现系统宽带已存凭据";
       credBtn.textContent = "一键读取";
@@ -221,7 +295,7 @@
     } else {
       $("home-cred-meta").textContent = "尚未配置宽带账号";
       credBtn.textContent = "去配置";
-      credBtn.dataset.action = "gotoSettings";
+      credBtn.dataset.action = "openCredEditor";
     }
 
     // Right Card: Network Route & Health Verdict
@@ -231,7 +305,7 @@
       hPill.className = "pill-tag error";
       hPill.textContent = "死代理警报";
       $("home-verdict-title").textContent = "代理端口未监听，可能导致无法上网";
-      $("home-verdict-desc").textContent = "系统代理指向 " + px.systemProxyServer + " 但代理客户端未运行。";
+      $("home-verdict-desc").textContent = "系统代理指向 " + sysProxyLabel + " 但代理客户端未运行。";
       fixBtn.textContent = "一键恢复直连";
       fixBtn.dataset.action = "rescueDeadProxy";
     } else if (!proxySyncOn) {
@@ -239,7 +313,7 @@
         hPill.className = "pill-tag warn";
         hPill.textContent = "残留代理";
         $("home-verdict-title").textContent = "宽带连接残留旧代理，建议切回直连";
-        $("home-verdict-desc").textContent = "当前为本地宽带直连模式，但宽带条目仍指向 " + (px.pppoeProxyServer || "旧代理") + "。";
+        $("home-verdict-desc").textContent = "当前为本地宽带直连模式，但宽带条目仍指向 " + (px.pppoeProxyServer || px.pppoePacUrl || "旧代理") + "。";
         fixBtn.textContent = "切回直连";
         fixBtn.dataset.action = "ensureDirectNow";
       } else {
@@ -254,7 +328,7 @@
       hPill.className = "pill-tag error";
       hPill.textContent = "中文名风险";
       $("home-verdict-title").textContent = "开启代理同步时，中文宽带名易失效";
-      $("home-verdict-desc").textContent = "建议一键克隆为纯英文 Broadband 并清理乱码。";
+      $("home-verdict-desc").textContent = "建议一键克隆为独立英文 Broadband 并清理乱码。";
       fixBtn.textContent = "迁移 Broadband";
       fixBtn.dataset.action = "migrateToEnglish";
     } else if (!px.isSynced) {
@@ -280,18 +354,52 @@
       fixBtn.dataset.action = "syncProxyNow";
     }
 
-    // Conditional alert
+    // Conditional Alert Strip（按风险优先级展示）
     const alertBox = $("home-alert");
-    if (ras.activeOtherPppoe && !ras.connected) {
+    const alertLed = alertBox.querySelector(".node-led");
+    const alertBtn = $("home-alert-btn");
+    if (s.credentialSourceMissing) {
       alertBox.style.display = "flex";
-      $("home-alert-text").textContent = "旧宽带「" + ras.activeOtherPppoe + "」正占用线路，点右侧按钮无缝切换到「" + cfg.connectionName + "」。";
-      $("home-alert-btn").style.display = "inline-flex";
-      $("home-alert-btn").textContent = "无缝切换";
-      $("home-alert-btn").dataset.action = "switchPppoeNow";
+      alertLed.className = "node-led error";
+      $("home-alert-text").textContent = s.credentialSourceEntry
+        ? ("原凭据来源「" + s.credentialSourceEntry + "」已删除导致密码失效，请补输一次宽带密码以彻底独立。")
+        : "找不到当前宽带的已保存密码（可能原连接被删或尚未补录），请补输一次密码。";
+      alertBtn.style.display = "inline-flex";
+      alertBtn.textContent = "去补录密码";
+      alertBtn.dataset.action = "openCredEditor";
+    } else if (!s.credentialIndependent && s.credentialSourceEntry) {
+      alertBox.style.display = "flex";
+      alertLed.className = "node-led warn";
+      $("home-alert-text").textContent = "当前宽带「" + cfg.connectionName + "」的密码仍依赖旧连接「" + s.credentialSourceEntry + "」，暂勿删除旧连接；补输一次密码即可彻底解耦。";
+      alertBtn.style.display = "inline-flex";
+      alertBtn.textContent = "立即解耦";
+      alertBtn.dataset.action = "openCredEditor";
+    } else if (!s.currentConnectionExists && cfg.connectionName) {
+      alertBox.style.display = "flex";
+      alertLed.className = "node-led error";
+      $("home-alert-text").textContent = "目标宽带「" + cfg.connectionName + "」已不在系统电话簿中，请前往设置重新选择或新建。";
+      alertBtn.style.display = "inline-flex";
+      alertBtn.textContent = "去设置";
+      alertBtn.dataset.action = "gotoSettings";
+    } else if (s.autostartInstalled && s.autostartPathMismatch) {
+      alertBox.style.display = "flex";
+      alertLed.className = "node-led warn";
+      $("home-alert-text").textContent = "检测到 YeLink 文件夹已移动或更新版本，开机自启仍指向旧路径，点击一键修复。";
+      alertBtn.style.display = "inline-flex";
+      alertBtn.textContent = "修复自启路径";
+      alertBtn.dataset.action = "fixAutostartPath";
+    } else if (ras.activeOtherPppoe && !ras.connected) {
+      alertBox.style.display = "flex";
+      alertLed.className = "node-led warn";
+      $("home-alert-text").textContent = "旧宽带「" + ras.activeOtherPppoe + "」正占用线路（后台已礼让暂停自动抢拨），点右侧无缝切换到「" + cfg.connectionName + "」。";
+      alertBtn.style.display = "inline-flex";
+      alertBtn.textContent = "无缝切换";
+      alertBtn.dataset.action = "switchPppoeNow";
     } else if (s.conflictingDialer) {
       alertBox.style.display = "flex";
+      alertLed.className = "node-led warn";
       $("home-alert-text").textContent = s.conflictingDialer;
-      $("home-alert-btn").style.display = "none";
+      alertBtn.style.display = "none";
     } else {
       alertBox.style.display = "none";
     }
@@ -299,13 +407,22 @@
 
   function renderProxy(s) {
     const px = s.proxyDiag;
-    const deadProxy = px.systemProxyEnabled && !px.proxyPortListening;
+    const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
+    const deadProxy = hasSysProxy && !px.proxyPortListening;
 
     $("cmp-conn-name").textContent = s.config.connectionName || "Broadband";
-    $("cmp-sys-server").textContent = px.systemProxyEnabled ? (px.systemProxyServer || px.systemAutoConfigUrl || "PAC") : "直连";
-    $("cmp-sys-meta").textContent = px.systemProxyEnabled ? (px.proxyPortListening ? "端口监听正常" : "端口未监听（死代理）") : "未开启系统代理";
+    if (px.systemProxyEnabled && px.systemProxyServer) {
+      $("cmp-sys-server").textContent = px.systemProxyServer;
+      $("cmp-sys-meta").textContent = px.proxyPortListening ? "端口监听正常" : "端口未监听（死代理）";
+    } else if (px.systemAutoConfigUrl) {
+      $("cmp-sys-server").textContent = "PAC 脚本";
+      $("cmp-sys-meta").textContent = (px.proxyPortListening ? "PAC 生效 · " : "PAC 未监听 · ") + px.systemAutoConfigUrl;
+    } else {
+      $("cmp-sys-server").textContent = "直连";
+      $("cmp-sys-meta").textContent = "未开启系统代理";
+    }
 
-    $("cmp-pppoe-server").textContent = px.pppoeProxyEnabled ? (px.pppoeProxyServer || "已开启") : "直连";
+    $("cmp-pppoe-server").textContent = px.pppoeProxyEnabled ? (px.pppoeProxyServer || px.pppoePacUrl || "已开启") : "直连";
     $("cmp-pppoe-meta").textContent = px.syncDetail;
 
     const badge = $("proxy-sync-badge");
@@ -322,81 +439,111 @@
     }
 
     const selSrc = $("sel-migrate-src");
-    selSrc.innerHTML = "";
     const cnList = (s.phonebookEntries || []).filter((e) => e.hasNonAscii && e.isPppoe !== false);
     if (cnList.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "无中文宽带";
-      selSrc.appendChild(opt);
+      syncSelectOptions(selSrc, [{ value: "", label: "无中文宽带" }], "");
       $("btn-migrate").disabled = true;
     } else {
-      cnList.forEach((e) => {
-        const opt = document.createElement("option");
-        opt.value = e.name;
-        opt.textContent = e.name;
-        selSrc.appendChild(opt);
-      });
+      syncSelectOptions(selSrc, cnList.map((e) => ({ value: e.name, label: e.name })), null);
       $("btn-migrate").disabled = false;
     }
 
     $("backup-status").textContent = px.hasBackup ? ("备份 " + px.latestBackupTime) : "";
     $("btn-restore-backup").disabled = !px.hasBackup;
+    const pbkBtn = $("btn-restore-pbk");
+    const showSeparatePbk = !!px.hasPhonebookBackup && px.latestPhonebookBackupTime !== px.latestBackupTime;
+    pbkBtn.style.display = showSeparatePbk ? "inline-block" : "none";
+    pbkBtn.title = showSeparatePbk ? ("还原最近一次包含电话簿的备份：" + px.latestPhonebookBackupTime) : "";
 
-    const tbody = $("conn-table-body");
-    tbody.innerHTML = "";
-    (px.connectionEntries || []).forEach((row) => {
-      const tr = document.createElement("tr");
-      const tag = row.isMojibake
-        ? `<span class="pill-tag error">乱码残留</span>`
-        : (row.name.toLowerCase() === (s.config.connectionName || "").toLowerCase()
-          ? `<span class="pill-tag">当前宽带</span>`
-          : `<span class="foot-meta">正常</span>`);
-      tr.innerHTML = `
-        <td class="num">${escapeHtml(row.name)}</td>
-        <td>${row.proxyEnabled ? "走代理" : "直连"} <span class="foot-meta">(${row.flags})</span></td>
-        <td class="num">${escapeHtml(row.proxyServer || row.pacUrl || "—")}</td>
-        <td class="col-right">${tag}</td>
-      `;
-      tbody.appendChild(tr);
-    });
+    const rows = px.connectionEntries || [];
+    const tableSig = (s.config.connectionName || "") + "|" + rows.map((r) => [r.name, r.proxyEnabled, r.flags, r.proxyServer, r.pacUrl, r.isMojibake].join(",")).join(";");
+    if (tableSig !== lastConnTableSig) {
+      lastConnTableSig = tableSig;
+      const tbody = $("conn-table-body");
+      tbody.innerHTML = "";
+      rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        const tag = row.isMojibake
+          ? `<span class="pill-tag error">乱码残留</span>`
+          : (row.name.toLowerCase() === (s.config.connectionName || "").toLowerCase()
+            ? `<span class="pill-tag">当前宽带</span>`
+            : `<span class="foot-meta">正常</span>`);
+        tr.innerHTML = `
+          <td class="num">${escapeHtml(row.name)}</td>
+          <td>${row.proxyEnabled ? "走代理" : "直连"} <span class="foot-meta">(${row.flags})</span></td>
+          <td class="num">${escapeHtml(row.proxyServer || row.pacUrl || "—")}</td>
+          <td class="col-right">${tag}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
   }
 
   function renderSettings(s) {
     const cfg = s.config;
-    const selConn = $("sel-connection");
-    selConn.innerHTML = "";
-    const entries = (s.phonebookEntries || []).filter((e) => e.isPppoe !== false);
-    if (entries.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = cfg.connectionName || "Broadband";
-      opt.textContent = (cfg.connectionName || "Broadband") + "（待新建）";
-      selConn.appendChild(opt);
+    const pppoeEntries = (s.phonebookEntries || []).filter((e) => e.isPppoe !== false);
+
+    // 1. 宽带连接下拉框（防刷新打断 + 缺失显式标注）
+    const connOpts = pppoeEntries.length === 0
+      ? [{ value: cfg.connectionName || "Broadband", label: (cfg.connectionName || "Broadband") + "（待新建）" }]
+      : pppoeEntries.map((e) => ({
+          value: e.name,
+          label: `${e.name}（${e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文"}）`
+        }));
+    syncSelectOptions($("sel-connection"), connOpts, cfg.connectionName || "", (v) => `${v}（已缺失 · 请重选或新建）`);
+
+    // 2. 本机其他宽带连接防误删面板
+    const otherEntries = pppoeEntries.filter((e) => e.name.toLowerCase() !== (cfg.connectionName || "").toLowerCase());
+    const legacyPanel = $("legacy-conn-panel");
+    if (otherEntries.length === 0) {
+      legacyPanel.style.display = "none";
+      lastLegacySig = "";
     } else {
-      entries.forEach((e) => {
-        const opt = document.createElement("option");
-        opt.value = e.name;
-        const t = e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文";
-        opt.textContent = `${e.name}（${t}）`;
-        selConn.appendChild(opt);
-      });
+      legacyPanel.style.display = "block";
+      const legacySig = otherEntries.map((e) => [e.name, e.roleTag, e.canSafeDelete, e.hasSavedCredential].join(",")).join(";");
+      if (legacySig !== lastLegacySig) {
+        lastLegacySig = legacySig;
+        const listEl = $("legacy-conn-list");
+        listEl.innerHTML = "";
+        otherEntries.forEach((e) => {
+          const item = document.createElement("div");
+          item.className = "g-legacy-item";
+          let badgeHtml = `<span class="foot-meta">其他宽带</span>`;
+          if (e.roleTag === "cred-source") {
+            badgeHtml = `<span class="pill-tag warn">凭据来源 · 暂勿删除</span>`;
+          } else if (e.roleTag === "safe-delete") {
+            badgeHtml = `<span class="pill-tag">已解耦 · 可安全删除</span>`;
+          }
+          const btnDisabled = e.canSafeDelete ? "" : "disabled";
+          const btnTitle = e.canSafeDelete ? "备份后从系统中安全删除此旧连接" : "当前宽带仍依赖此连接的密码，请先补输密码解耦";
+          item.innerHTML = `
+            <div class="g-legacy-info">
+              <span class="g-legacy-name num">${escapeHtml(e.name)}</span>
+              ${badgeHtml}
+            </div>
+            <button class="g-danger-btn g-btn-xs" type="button" data-del-conn="${escapeHtml(e.name)}" title="${escapeHtml(btnTitle)}" ${btnDisabled}>安全删除</button>
+          `;
+          listEl.appendChild(item);
+        });
+      }
     }
-    if (cfg.connectionName) selConn.value = cfg.connectionName;
 
-    const selAdp = $("sel-adapter");
-    selAdp.innerHTML = `<option value="">自动选择在线有线网卡</option>`;
+    // 3. 物理网卡下拉框（防刷新打断 + 拔掉拓展坞显式标注）
+    const adpOpts = [{ value: "", label: "自动选择在线有线网卡" }];
     (s.adapters || []).filter((a) => a.isPhysical).forEach((a) => {
-      const opt = document.createElement("option");
-      opt.value = a.name;
-      opt.textContent = `${a.name}（${a.status} · ${a.isWifi ? "无线" : "有线"}）`;
-      selAdp.appendChild(opt);
+      adpOpts.push({
+        value: a.name,
+        label: `${a.name}（${a.status} · ${a.isWifi ? "无线" : "有线"}）`
+      });
     });
-    selAdp.value = cfg.physicalAdapterName || "";
+    syncSelectOptions($("sel-adapter"), adpOpts, cfg.physicalAdapterName || "", (v) => `${v}（未插入/离线）`);
 
-    // 始终同步后端权威开关状态，仅在用户正在输入账号密码表单时不覆盖输入框
+    // 4. 凭据与开关状态
     if (!formHydrated || $("dial-form").style.display === "none") {
       $("inp-username").value = s.savedUsername || "";
     }
+    $("btn-clear-cred").style.display = s.hasCredential ? "inline-flex" : "none";
+
     $("chk-autodial").checked = !!cfg.autoDialEnabled;
     $("chk-skip-other").checked = !!cfg.skipWhenOtherPhysicalInternet;
     $("chk-proxysync").checked = !!cfg.proxySyncEnabled;
@@ -407,34 +554,43 @@
     }
     formHydrated = true;
 
-    if (s.credentialMode === "windows") {
-      $("hint-password").textContent = "系统托管凭据 · " + s.savedUsername + "（免输密码）";
+    if (s.credentialSourceMissing) {
+      $("hint-password").textContent = "凭据已失效（原宽带已删或未补录），请点「修改」重输密码";
     } else if (s.credentialMode === "dpapi") {
-      $("hint-password").textContent = "DPAPI 加密 · " + s.savedUsername;
+      $("hint-password").textContent = "DPAPI 独立加密 · " + s.savedUsername + "（与旧连接完全解耦）";
+    } else if (s.credentialMode === "windows") {
+      $("hint-password").textContent = s.credentialIndependent
+        ? ("系统独立凭据 · " + s.savedUsername)
+        : ("系统托管 · " + s.savedUsername + "（依赖「" + s.credentialSourceEntry + "」，建议补输密码解耦）");
     } else {
       $("hint-password").textContent = s.windowsHasSavedCred
-        ? "检测到系统已存凭据，可点右侧一键读取"
-        : "尚未配置账号密码";
+        ? "检测到当前宽带已有系统凭据，可点「一键读取」"
+        : "尚未为当前宽带配置独立账号密码";
     }
 
     $("proxy-client-sub").textContent = cfg.proxyClientPath
       ? ("已关联：" + cfg.proxyClientPath)
       : "未关联（选定后主页会出现一键联启按钮）";
+    $("btn-clear-proxy-app").style.display = cfg.proxyClientPath ? "inline-flex" : "none";
 
     const logs = s.logs || [];
     $("log-count").textContent = logs.length + " 条日志";
-    $("log-box").innerHTML = logs.length === 0
-      ? `<div class="foot-meta">暂无日志。</div>`
-      : logs.map((l) => `
-          <div class="log-line">
-            <span class="log-time">${escapeHtml(l.time)}</span>
-            <span class="log-lvl-${escapeHtml(l.level)}">${escapeHtml(l.level)}</span>
-            <span>${escapeHtml(l.message)}</span>
-          </div>
-        `).join("");
+    const logsSig = logs.length > 0 ? (logs.length + "|" + logs[0].time + "|" + logs[0].message) : "empty";
+    if (logsSig !== lastLogsSig) {
+      lastLogsSig = logsSig;
+      $("log-box").innerHTML = logs.length === 0
+        ? `<div class="foot-meta">暂无日志。</div>`
+        : logs.map((l) => `
+            <div class="log-line">
+              <span class="log-time">${escapeHtml(l.time)}</span>
+              <span class="log-lvl-${escapeHtml(l.level)}">${escapeHtml(l.level)}</span>
+              <span>${escapeHtml(l.message)}</span>
+            </div>
+          `).join("");
+    }
   }
 
-  // Events
+  // Navigation & Global Events
   document.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   $("btn-goto-proxy").addEventListener("click", () => switchTab("proxy"));
   $("btn-refresh").addEventListener("click", (e) => invoke("getSnapshot", {}, e.currentTarget));
@@ -453,11 +609,12 @@
   $("step-2").addEventListener("click", () => {
     if ($("step-2").classList.contains("done")) return;
     if (snapshot && snapshot.windowsHasSavedCred) invoke("importSystemCredential", {});
-    else switchTab("settings");
+    else openCredentialEditor(snapshot ? snapshot.savedUsername : "", false);
   });
   $("step-3").addEventListener("click", () => {
     if ($("step-3").classList.contains("done")) return;
-    saveBootFromHome("oneshot", true);
+    const curMode = (snapshot && snapshot.config && snapshot.config.bootMode) || "oneshot";
+    saveBootFromHome(curMode, true);
   });
 
   $("btn-launch-proxy").addEventListener("click", (e) => invoke("launchProxyAndSync", {}, e.currentTarget));
@@ -466,46 +623,47 @@
     invoke(m === "disconnect" ? "disconnectNow" : "dialNow", {}, e.currentTarget);
   });
 
+  // 第一性原理：切换开机模式只改 bootMode，不静默覆盖“缩进托盘”且不无故卸载未开启的计划任务
   async function saveBootFromHome(newMode, newAutostart) {
-    const cfg = (snapshot && snapshot.config) || {};
-    const mode = newMode || cfg.bootMode || "oneshot";
-    const auto = newAutostart !== undefined ? newAutostart : !!(snapshot && snapshot.autostartInstalled);
-    if (auto && snapshot && !snapshot.hasCredential) {
-      $("home-chk-autostart").checked = false;
-      showToast(snapshot.windowsHasSavedCred ? "请先点「一键读取」绑定系统宽带凭据，再开启开机直连。" : "请先配置宽带账号密码，再开启开机直连。", true);
-      return;
+    const payload = {};
+    if (newMode !== undefined) payload.bootMode = newMode;
+    if (newAutostart !== undefined) {
+      if (newAutostart && snapshot && !snapshot.hasCredential) {
+        $("home-chk-autostart").checked = false;
+        showToast(snapshot.windowsHasSavedCred ? "请先点「一键读取」或配置宽带密码，再开启开机直连。" : "请先配置宽带账号密码，再开启开机直连。", true);
+        return;
+      }
+      payload.autostartEnabled = newAutostart;
     }
-    const minTray = mode === "daemon";
-    $("chk-min-tray").checked = minTray;
-    await invoke("saveSettings", { bootMode: mode, autostartEnabled: auto, minimizeToTray: minTray });
+    await invoke("saveSettings", payload);
   }
 
   $("mode-oneshot").addEventListener("click", () => saveBootFromHome("oneshot", undefined));
   $("mode-daemon").addEventListener("click", () => saveBootFromHome("daemon", undefined));
   $("home-chk-autostart").addEventListener("change", (e) => saveBootFromHome(undefined, e.target.checked));
 
-  $("btn-home-cred-action").addEventListener("click", (e) => {
-    const act = e.currentTarget.dataset.action;
+  function handleDynamicAction(act, btn) {
+    if (!act) return;
     if (act === "gotoSettings") { switchTab("settings"); return; }
-    invoke(act, {}, e.currentTarget);
-  });
-  $("btn-home-fix").addEventListener("click", (e) => {
-    const a = e.currentTarget.dataset.action;
-    if (!a) return;
-    if (a === "probeFromHome") {
+    if (act === "openCredEditor") { openCredentialEditor(snapshot ? snapshot.savedUsername : "", true); return; }
+    if (act === "probeFromHome") {
       switchTab("proxy");
       $("btn-probe-net").click();
       return;
     }
-    invoke(a, {}, e.currentTarget);
-  });
-  $("home-alert-btn").addEventListener("click", (e) => { const a = e.currentTarget.dataset.action; if (a) invoke(a, {}, e.currentTarget); });
+    invoke(act, {}, btn);
+  }
+
+  $("btn-home-cred-action").addEventListener("click", (e) => handleDynamicAction(e.currentTarget.dataset.action, e.currentTarget));
+  $("btn-home-fix").addEventListener("click", (e) => handleDynamicAction(e.currentTarget.dataset.action, e.currentTarget));
+  $("home-alert-btn").addEventListener("click", (e) => handleDynamicAction(e.currentTarget.dataset.action, e.currentTarget));
 
   $("btn-proxy-sync").addEventListener("click", (e) => invoke("syncProxyNow", {}, e.currentTarget));
   $("btn-rescue-proxy").addEventListener("click", (e) => invoke("rescueDeadProxy", {}, e.currentTarget));
   $("btn-copy-diag").addEventListener("click", (e) => invoke("copyDiagnosticCard", {}, e.currentTarget));
   $("btn-clean-mojibake").addEventListener("click", (e) => invoke("cleanMojibake", {}, e.currentTarget));
-  $("btn-restore-backup").addEventListener("click", (e) => invoke("restoreBackup", {}, e.currentTarget));
+  $("btn-restore-backup").addEventListener("click", (e) => invoke("restoreBackup", { restoreKind: "latest" }, e.currentTarget));
+  $("btn-restore-pbk").addEventListener("click", (e) => invoke("restoreBackup", { restoreKind: "phonebook" }, e.currentTarget));
   $("btn-migrate").addEventListener("click", (e) => {
     const src = $("sel-migrate-src").value;
     const dst = $("inp-migrate-dst").value.trim() || "Broadband";
@@ -522,25 +680,85 @@
       $("probe-banner").style.display = "flex";
       $("probe-direct-dot").className = "node-led " + (pr.directOk ? "ok" : "error");
       $("probe-direct-val").textContent = pr.directNote;
-      $("probe-proxy-dot").className = "node-led " + (pr.proxyOk ? "ok" : "warn");
+      $("probe-proxy-dot").className = "node-led " + (pr.proxyOk ? (pr.proxySyncWarning ? "warn" : "ok") : "warn");
       $("probe-proxy-val").textContent = pr.proxyNote;
       const ipv6 = snapshot && snapshot.rasStatus ? snapshot.rasStatus.ipv6 : "";
       $("probe-ipv6-val").textContent = ipv6 ? "已分配" : "未分配";
     }
   });
 
-  $("btn-create-broadband").addEventListener("click", (e) => invoke("createBroadband", { targetConnection: "Broadband" }, e.currentTarget));
+  // 自定义名称新建宽带
+  $("btn-create-broadband").addEventListener("click", () => {
+    const form = $("create-conn-form");
+    const open = form.style.display === "none";
+    form.style.display = open ? "block" : "none";
+    if (open) {
+      $("inp-new-conn").focus();
+      $("inp-new-conn").select();
+    }
+  });
+  $("btn-cancel-create").addEventListener("click", () => { $("create-conn-form").style.display = "none"; });
+  $("create-conn-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const targetName = $("inp-new-conn").value.trim() || "Broadband";
+    const resp = await invoke("createBroadband", { targetConnection: targetName }, $("btn-confirm-create"));
+    if (resp && resp.ok) {
+      $("create-conn-form").style.display = "none";
+      openCredentialEditor("", false);
+    }
+  });
+
+  // 安全删除旧宽带（事件委托）
+  $("legacy-conn-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-del-conn]");
+    if (!btn || btn.disabled) return;
+    const name = btn.getAttribute("data-del-conn");
+    if (!name) return;
+    invoke("deleteConnection", { connectionName: name }, btn);
+  });
+
   $("btn-import-sys-cred").addEventListener("click", async (e) => {
     const resp = await invoke("importSystemCredential", { connectionName: $("sel-connection").value }, e.currentTarget);
-    if (resp && resp.ok && resp.snapshot) {
+    if (resp && resp.ok && resp.snapshot && !resp.needPasswordUser) {
       $("inp-username").value = resp.snapshot.savedUsername || "";
       $("inp-password").value = "";
     }
   });
+  $("btn-clear-cred").addEventListener("click", async (e) => {
+    const resp = await invoke("clearCredential", {}, e.currentTarget);
+    if (resp && resp.ok) {
+      $("inp-username").value = "";
+      $("inp-password").value = "";
+    }
+  });
+
   $("btn-desktop-shortcut").addEventListener("click", (e) => invoke("createDesktopSyncShortcut", {}, e.currentTarget));
   $("btn-pick-proxy-app").addEventListener("click", (e) => invoke("pickProxyClient", {}, e.currentTarget));
+  $("btn-clear-proxy-app").addEventListener("click", (e) => invoke("saveSettings", { clearProxyClient: true }, e.currentTarget));
   $("btn-open-win-dial").addEventListener("click", () => invoke("openDialSettings"));
   $("btn-open-folder").addEventListener("click", () => invoke("openDataFolder"));
+  let resetConfirmTimer = null;
+  $("btn-reset-config").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = "再点确认重置";
+      btn.className = "g-danger-btn";
+      clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = setTimeout(() => {
+        btn.dataset.armed = "0";
+        btn.textContent = "重置软件配置";
+        btn.className = "g-outline-btn";
+      }, 4500);
+      showToast("再次点击将清空 YeLink 配置与已存凭据（不影响系统宽带和备份）。");
+      return;
+    }
+    clearTimeout(resetConfirmTimer);
+    btn.dataset.armed = "0";
+    btn.textContent = "重置软件配置";
+    btn.className = "g-outline-btn";
+    await invoke("resetAppConfig", {}, btn);
+  });
   $("btn-quit-app").addEventListener("click", () => invoke("quitApp"));
 
   $("btn-toggle-cred-edit").addEventListener("click", () => {
@@ -550,29 +768,23 @@
     $("btn-toggle-cred-edit").textContent = open ? "收起" : "修改";
   });
 
-  function autoSaveToggle() {
+  // 局部补丁保存：每个控件只提交自身字段，绝不连带覆盖其他未触碰的设置
+  $("sel-connection").addEventListener("change", () => invoke("saveSettings", { connectionName: $("sel-connection").value }));
+  $("sel-adapter").addEventListener("change", () => invoke("saveSettings", { physicalAdapterName: $("sel-adapter").value }));
+  $("chk-autodial").addEventListener("change", () => invoke("saveSettings", { autoDialEnabled: $("chk-autodial").checked }));
+  $("chk-skip-other").addEventListener("change", () => invoke("saveSettings", { skipWhenOtherPhysicalInternet: $("chk-skip-other").checked }));
+  $("chk-proxysync").addEventListener("change", () => invoke("saveSettings", { proxySyncEnabled: $("chk-proxysync").checked }));
+  $("chk-auto-rescue").addEventListener("change", () => invoke("saveSettings", { autoRescueDeadProxy: $("chk-auto-rescue").checked }));
+  $("chk-min-tray").addEventListener("change", () => invoke("saveSettings", { minimizeToTray: $("chk-min-tray").checked }));
+  $("inp-delay").addEventListener("change", () => {
     const rawDelay = parseInt($("inp-delay").value, 10);
     const safeDelay = Number.isNaN(rawDelay) ? 5 : Math.max(0, Math.min(120, rawDelay));
-    invoke("saveSettings", {
-      connectionName: $("sel-connection").value,
-      physicalAdapterName: $("sel-adapter").value,
-      autoDialEnabled: $("chk-autodial").checked,
-      skipWhenOtherPhysicalInternet: $("chk-skip-other").checked,
-      proxySyncEnabled: $("chk-proxysync").checked,
-      autoRescueDeadProxy: $("chk-auto-rescue").checked,
-      minimizeToTray: $("chk-min-tray").checked,
-      autostartDelaySeconds: safeDelay
-    });
-  }
-
-  ["sel-connection", "sel-adapter", "chk-autodial", "chk-skip-other", "chk-proxysync", "chk-auto-rescue", "chk-min-tray", "inp-delay"].forEach((id) => {
-    $(id).addEventListener("change", autoSaveToggle);
+    invoke("saveSettings", { autostartDelaySeconds: safeDelay });
   });
 
   $("dial-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const resp = await invoke("saveSettings", {
-      connectionName: $("sel-connection").value,
       username: $("inp-username").value.trim(),
       password: $("inp-password").value
     }, $("btn-save-settings"));
@@ -585,14 +797,14 @@
 
   function getPreviewSnapshot() {
     return {
-      version: "1.5.0",
+      version: "1.6.0",
       config: {
         connectionName: "Broadband",
         autoDialEnabled: true,
         proxySyncEnabled: false,
         autoRescueDeadProxy: true,
         proxyClientPath: "",
-        physicalAdapterName: "以太网",
+        physicalAdapterName: "",
         skipWhenOtherPhysicalInternet: true,
         autostartDelaySeconds: 5,
         bootMode: "oneshot",
@@ -603,11 +815,15 @@
       savedUsername: "20260001",
       windowsHasSavedCred: true,
       windowsSavedUsername: "20260001",
-      credentialMode: "windows",
+      credentialMode: "dpapi",
+      credentialIndependent: true,
+      credentialSourceEntry: "",
+      credentialSourceMissing: false,
+      currentConnectionExists: true,
       rasStatus: { connected: true, stateCode: 8192, stateText: "已连接", ipv4: "100.65.239.50", ipv6: "", connectionName: "Broadband", activeOtherPppoe: "" },
       phonebookEntries: [
-        { name: "Broadband", hasNonAscii: false, isPppoe: true },
-        { name: "宽带连接", hasNonAscii: true, isPppoe: true }
+        { name: "Broadband", hasNonAscii: false, isPppoe: true, roleTag: "current", canSafeDelete: false, hasSavedCredential: true },
+        { name: "宽带连接", hasNonAscii: true, isPppoe: true, roleTag: "safe-delete", canSafeDelete: true, hasSavedCredential: true }
       ],
       chineseEntries: ["宽带连接"],
       adapters: [
@@ -617,10 +833,13 @@
       proxyDiag: {
         systemProxyEnabled: false,
         systemProxyServer: "",
+        systemAutoConfigUrl: "",
+        hasEffectiveSystemProxy: false,
         proxyPortListening: false,
         pppoeEntryExists: true,
         pppoeProxyEnabled: false,
         pppoeProxyServer: "",
+        pppoePacUrl: "",
         isSynced: true,
         syncDetail: "系统未开代理，宽带连接为直连（一致）。",
         mojibakeEntries: [],
@@ -629,14 +848,16 @@
           { name: "Broadband", flags: 1, proxyEnabled: false, proxyServer: "", isMojibake: false }
         ],
         hasBackup: true,
-        latestBackupTime: "20261128_213000"
+        latestBackupTime: "20261201_160000",
+        hasPhonebookBackup: true,
+        latestPhonebookBackupTime: "20261201_160000"
       },
       autostartInstalled: true,
+      autostartPathMismatch: false,
       conflictingDialer: "",
       daemonState: "在线守护中",
       logs: [
-        { time: "21:30:12", level: "INFO", message: "YeLink v1.5.0 启动，检测到 Broadband 已在线（本地宽带直连）。" },
-        { time: "21:30:13", level: "INFO", message: "宽带「Broadband」当前为本地直连模式。" }
+        { time: "16:00:12", level: "INFO", message: "YeLink v1.6.0 启动，检测到 Broadband 已在线（独立凭据 · 本地宽带直连）。" }
       ]
     };
   }

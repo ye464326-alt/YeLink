@@ -48,6 +48,7 @@ namespace YeLink
 
             return result
                 .OrderByDescending(a => a.IsPhysical)
+                .ThenBy(a => a.IsWifi)
                 .ThenByDescending(a => a.Status == "Up")
                 .ThenBy(a => a.Name)
                 .ToList();
@@ -73,11 +74,14 @@ namespace YeLink
             return set;
         }
 
-        public static bool IsPhysicalAdapterReady(YeLinkConfig config, out string activeName)
+        /// <summary>
+        /// 判定物理有线网卡是否就绪。未手动绑定网卡时，仅匹配在线的物理有线网卡（绝不把 Wi-Fi 当作网线就绪）。
+        /// </summary>
+        public static bool IsPhysicalAdapterReady(YeLinkConfig config, out string activeName, List<AdapterInfo> preloaded = null)
         {
             activeName = "";
-            var adapters = GetAdapters().Where(a => a.IsPhysical && a.Status == "Up").ToList();
-            if (!string.IsNullOrWhiteSpace(config.PhysicalAdapterName))
+            var adapters = (preloaded ?? GetAdapters()).Where(a => a.IsPhysical && a.Status == "Up").ToList();
+            if (config != null && !string.IsNullOrWhiteSpace(config.PhysicalAdapterName))
             {
                 var matched = adapters.FirstOrDefault(a => string.Equals(a.Name, config.PhysicalAdapterName, StringComparison.OrdinalIgnoreCase));
                 if (matched != null)
@@ -88,37 +92,38 @@ namespace YeLink
                 return false;
             }
 
-            // Prefer wired Ethernet over Wi-Fi if unbound
+            // 自动模式只认物理有线网卡（避免未插网线连认证 Wi-Fi 时反复强拨 PPPoE）
             var wired = adapters.FirstOrDefault(a => !a.IsWifi);
-            var pick = wired ?? adapters.FirstOrDefault();
-            if (pick != null)
+            if (wired != null)
             {
-                activeName = pick.Name;
+                activeName = wired.Name;
                 return true;
             }
             return false;
         }
 
-        public static bool HasOtherPhysicalInternet(string excludePppoeName, out string otherInterface)
+        public static bool HasOtherPhysicalInternet(string excludePppoeName, out string otherInterface, List<AdapterInfo> preloaded = null)
         {
             otherInterface = "";
             try
             {
                 var physicalNames = new HashSet<string>(
-                    GetAdapters().Where(a => a.IsPhysical && a.Status == "Up").Select(a => a.Name),
+                    (preloaded ?? GetAdapters()).Where(a => a.IsPhysical && a.Status == "Up").Select(a => a.Name),
                     StringComparer.OrdinalIgnoreCase);
 
                 if (physicalNames.Count == 0) return false;
 
-                // IPv4Connectivity == 4 means Internet in MSFT_NetConnectionProfile
-                using (var searcher = new ManagementObjectSearcher("root\\StandardCimv2", "SELECT InterfaceAlias, IPv4Connectivity FROM MSFT_NetConnectionProfile"))
+                // IPv4Connectivity == 4 or IPv6Connectivity == 4 means Internet in MSFT_NetConnectionProfile
+                using (var searcher = new ManagementObjectSearcher("root\\StandardCimv2", "SELECT InterfaceAlias, IPv4Connectivity, IPv6Connectivity FROM MSFT_NetConnectionProfile"))
                 {
                     foreach (ManagementObject obj in searcher.Get())
                     {
                         string alias = obj["InterfaceAlias"] as string;
-                        object connVal = obj["IPv4Connectivity"];
-                        int conn = connVal != null ? Convert.ToInt32(connVal) : 0;
-                        if (conn == 4 &&
+                        object v4 = obj["IPv4Connectivity"];
+                        object v6 = obj["IPv6Connectivity"];
+                        int c4 = v4 != null ? Convert.ToInt32(v4) : 0;
+                        int c6 = v6 != null ? Convert.ToInt32(v6) : 0;
+                        if ((c4 == 4 || c6 == 4) &&
                             !string.IsNullOrWhiteSpace(alias) &&
                             !string.Equals(alias, excludePppoeName, StringComparison.OrdinalIgnoreCase) &&
                             physicalNames.Contains(alias))
