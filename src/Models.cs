@@ -1,27 +1,42 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading;
 
 namespace YeLink
 {
     public static class AppMeta
     {
         public const string AppName = "YeLink";
-        public const string Version = "1.6.0";
+        public const string Version = "1.6.1";
         public const string TaskName = "YeLink-AutoDial";
         public const string SingleInstanceMutex = "Local\\YeLink_App_Mutex_v1";
+        public const string IoBusyMutex = "Local\\YeLink_IoBusy_Mutex_v1";
+        public const string DialMutex = "Local\\YeLink_Dial_Mutex_v1";
+        public const string LogMutex = "Local\\YeLink_Log_Mutex_v1";
         public const string ShowWindowEvent = "Local\\YeLink_ShowWindow_Event_v1";
+        public const string ShutdownEvent = "Local\\YeLink_Shutdown_Event_v1";
+        public const string DefaultDirectProbeUrl = "http://www.msftconnecttest.com/connecttest.txt";
+        public const string DefaultProxyProbeUrl = "https://www.cloudflare.com/cdn-cgi/trace";
+
+        /// <summary>
+        /// 仅用于 --selftest 等离线隔离场景，避免测试写盘或日志污染用户真实 %LOCALAPPDATA%\YeLink。
+        /// </summary>
+        public static string DataDirOverride { get; set; }
 
         public static string DataDir
         {
             get
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "YeLink");
+                string dir = !string.IsNullOrWhiteSpace(DataDirOverride)
+                    ? DataDirOverride
+                    : Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "YeLink");
                 Directory.CreateDirectory(dir);
                 return dir;
             }
@@ -96,10 +111,16 @@ namespace YeLink
         [DataMember(Name = "proxyClientPath")]
         public string ProxyClientPath { get; set; }
 
+        [DataMember(Name = "directProbeUrl")]
+        public string DirectProbeUrl { get; set; }
+
+        [DataMember(Name = "proxyProbeUrl")]
+        public string ProxyProbeUrl { get; set; }
+
         [DataMember(Name = "configVersion")]
         public int ConfigVersion { get; set; }
 
-        public const int CurrentConfigVersion = 2;
+        public const int CurrentConfigVersion = 3;
 
         public static YeLinkConfig CreateDefault()
         {
@@ -122,8 +143,10 @@ namespace YeLink
                 CredentialSourceEntry = "",
                 BootMode = "oneshot",
                 HasEverConnected = false,
-                AutoRescueDeadProxy = true,
+                AutoRescueDeadProxy = false,
                 ProxyClientPath = "",
+                DirectProbeUrl = AppMeta.DefaultDirectProbeUrl,
+                ProxyProbeUrl = AppMeta.DefaultProxyProbeUrl,
                 ConfigVersion = CurrentConfigVersion
             };
         }
@@ -151,8 +174,23 @@ namespace YeLink
                 HasEverConnected = HasEverConnected,
                 AutoRescueDeadProxy = AutoRescueDeadProxy,
                 ProxyClientPath = ProxyClientPath,
+                DirectProbeUrl = DirectProbeUrl,
+                ProxyProbeUrl = ProxyProbeUrl,
                 ConfigVersion = ConfigVersion
             };
+        }
+
+        public static string SanitizeHttpUrl(string candidate, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return fallback;
+            Uri parsed;
+            if (Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out parsed) &&
+                (string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+            {
+                return parsed.AbsoluteUri;
+            }
+            return fallback;
         }
 
         public void Normalize()
@@ -165,6 +203,8 @@ namespace YeLink
             CredentialSourceEntry = CredentialSourceEntry.Trim();
             if (ProxyClientPath == null) ProxyClientPath = "";
             ProxyClientPath = ProxyClientPath.Trim();
+            DirectProbeUrl = SanitizeHttpUrl(DirectProbeUrl, AppMeta.DefaultDirectProbeUrl);
+            ProxyProbeUrl = SanitizeHttpUrl(ProxyProbeUrl, AppMeta.DefaultProxyProbeUrl);
             if (CheckIntervalSeconds < 3) CheckIntervalSeconds = 3;
             if (CheckIntervalSeconds > 300) CheckIntervalSeconds = 300;
             if (RetryBaseSeconds < 2) RetryBaseSeconds = 2;
@@ -177,6 +217,100 @@ namespace YeLink
             if (AutostartDelaySeconds > 120) AutostartDelaySeconds = 120;
             if (Theme != "dark") Theme = "light";
             if (BootMode != "daemon") BootMode = "oneshot";
+        }
+    }
+
+    public static class FileSafe
+    {
+        public static bool TryRunWithNamedMutex(string mutexName, int timeoutMs, Action action)
+        {
+            if (action == null) return true;
+            Mutex mtx = null;
+            bool acquired = false;
+            try
+            {
+                mtx = new Mutex(false, mutexName);
+                try
+                {
+                    acquired = mtx.WaitOne(timeoutMs);
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                if (!acquired) return false;
+                action();
+                return true;
+            }
+            finally
+            {
+                if (mtx != null)
+                {
+                    if (acquired)
+                    {
+                        try { mtx.ReleaseMutex(); } catch { }
+                    }
+                    try { mtx.Dispose(); } catch { }
+                }
+            }
+        }
+
+        public static void RunWithIoLock(Action action)
+        {
+            if (action == null) return;
+            if (!TryRunWithNamedMutex(AppMeta.IoBusyMutex, 5000, action))
+            {
+                // 极端情况下等待超时仍继续执行，保持可用性
+                action();
+            }
+        }
+
+        public static void AtomicWriteAllText(string targetPath, string content, Encoding encoding, Action<string> prepareTempFile = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetPath))
+                throw new ArgumentException("目标文件路径不能为空。");
+
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string tmpPath = targetPath + ".tmp." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N");
+            string bakPath = targetPath + ".bak";
+
+            RunWithIoLock(delegate
+            {
+                try
+                {
+                    using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var sw = new StreamWriter(fs, encoding ?? new UTF8Encoding(false)))
+                    {
+                        sw.Write(content ?? "");
+                        sw.Flush();
+                        fs.Flush(true);
+                    }
+
+                    if (prepareTempFile != null)
+                    {
+                        prepareTempFile(tmpPath);
+                    }
+
+                    if (File.Exists(targetPath))
+                    {
+                        File.Replace(tmpPath, targetPath, bakPath, true);
+                    }
+                    else
+                    {
+                        File.Move(tmpPath, targetPath);
+                    }
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    throw;
+                }
+            });
         }
     }
 
@@ -221,11 +355,10 @@ namespace YeLink
                     YeLinkConfig cfg = JsonHelper.Deserialize<YeLinkConfig>(json);
                     if (cfg == null) cfg = YeLinkConfig.CreateDefault();
                     bool migrated = false;
+                    int oldVersion = cfg.ConfigVersion;
                     if (cfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
                     {
-                        // 从 v1.4 及更早版本升级：切回默认本地宽带直连并默认开启死代理自动自愈
-                        cfg.ProxySyncEnabled = false;
-                        cfg.AutoRescueDeadProxy = true;
+                        // P1-3：版本迁移仅升级数据版本字段，绝不静默篡改用户已设置的功能开关（ProxySyncEnabled / AutoRescueDeadProxy）
                         cfg.ConfigVersion = YeLinkConfig.CurrentConfigVersion;
                         migrated = true;
                     }
@@ -234,15 +367,19 @@ namespace YeLink
                     {
                         try
                         {
-                            File.WriteAllText(target, JsonHelper.Serialize(cfg), new UTF8Encoding(false));
-                            AppLogger.Info("已将旧版配置升级为默认本地宽带直连模式（死代理自愈已开启）。");
+                            FileSafe.AtomicWriteAllText(target, JsonHelper.Serialize(cfg), new UTF8Encoding(false));
+                            AppLogger.Info("配置文件版本已从 v" + oldVersion + " 升级至 v" + YeLinkConfig.CurrentConfigVersion + "（仅更新版本号，未改动任何功能开关）。");
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            AppLogger.Warn("写回迁移后的配置文件失败：" + ex.Message);
+                        }
                     }
                     return cfg;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    AppLogger.Error("读取配置文件失败（" + target + "），已回退内存默认配置（未覆盖原文件）：" + ex.Message);
                     return YeLinkConfig.CreateDefault();
                 }
             }
@@ -254,10 +391,8 @@ namespace YeLink
             config.Normalize();
             lock (SyncLock)
             {
-                string dir = Path.GetDirectoryName(target);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string json = JsonHelper.Serialize(config);
-                File.WriteAllText(target, json, new UTF8Encoding(false));
+                FileSafe.AtomicWriteAllText(target, json, new UTF8Encoding(false));
             }
         }
     }
@@ -293,6 +428,8 @@ namespace YeLink
     public class RasStatusInfo
     {
         [DataMember(Name = "connected")] public bool Connected { get; set; }
+        [DataMember(Name = "queryFailed")] public bool QueryFailed { get; set; }
+        [DataMember(Name = "queryErrorCode")] public int QueryErrorCode { get; set; }
         [DataMember(Name = "stateCode")] public int StateCode { get; set; }
         [DataMember(Name = "stateText")] public string StateText { get; set; }
         [DataMember(Name = "ipv4")] public string Ipv4 { get; set; }
@@ -322,6 +459,7 @@ namespace YeLink
         [DataMember(Name = "proxyServer")] public string ProxyServer { get; set; }
         [DataMember(Name = "pacUrl")] public string PacUrl { get; set; }
         [DataMember(Name = "isMojibake")] public bool IsMojibake { get; set; }
+        [DataMember(Name = "isOrphanNonAscii")] public bool IsOrphanNonAscii { get; set; }
     }
 
     [DataContract]
@@ -338,7 +476,9 @@ namespace YeLink
         [DataMember(Name = "pppoePacUrl")] public string PppoePacUrl { get; set; }
         [DataMember(Name = "isSynced")] public bool IsSynced { get; set; }
         [DataMember(Name = "syncDetail")] public string SyncDetail { get; set; }
+        [DataMember(Name = "phonebookReadFailed")] public bool PhonebookReadFailed { get; set; }
         [DataMember(Name = "mojibakeEntries")] public List<string> MojibakeEntries { get; set; }
+        [DataMember(Name = "orphanNonAsciiEntries")] public List<string> OrphanNonAsciiEntries { get; set; }
         [DataMember(Name = "connectionEntries")] public List<ConnectionProxyEntry> ConnectionEntries { get; set; }
         [DataMember(Name = "hasBackup")] public bool HasBackup { get; set; }
         [DataMember(Name = "latestBackupTime")] public string LatestBackupTime { get; set; }
@@ -357,6 +497,7 @@ namespace YeLink
     [DataContract]
     public class AppSnapshot
     {
+        [DataMember(Name = "snapshotSeq")] public long SnapshotSeq { get; set; }
         [DataMember(Name = "version")] public string Version { get; set; }
         [DataMember(Name = "config")] public YeLinkConfig Config { get; set; }
         [DataMember(Name = "hasCredential")] public bool HasCredential { get; set; }
@@ -367,6 +508,8 @@ namespace YeLink
         [DataMember(Name = "credentialIndependent")] public bool CredentialIndependent { get; set; }
         [DataMember(Name = "credentialSourceEntry")] public string CredentialSourceEntry { get; set; }
         [DataMember(Name = "credentialSourceMissing")] public bool CredentialSourceMissing { get; set; }
+        [DataMember(Name = "credentialVaultCorrupted")] public bool CredentialVaultCorrupted { get; set; }
+        [DataMember(Name = "credentialError")] public string CredentialError { get; set; }
         [DataMember(Name = "currentConnectionExists")] public bool CurrentConnectionExists { get; set; }
         [DataMember(Name = "rasStatus")] public RasStatusInfo RasStatus { get; set; }
         [DataMember(Name = "phonebookEntries")] public List<PhonebookEntryInfo> PhonebookEntries { get; set; }
@@ -379,6 +522,7 @@ namespace YeLink
         [DataMember(Name = "autostartCommandPath")] public string AutostartCommandPath { get; set; }
         [DataMember(Name = "conflictingDialer")] public string ConflictingDialer { get; set; }
         [DataMember(Name = "daemonState")] public string DaemonState { get; set; }
+        [DataMember(Name = "isDialing")] public bool IsDialing { get; set; }
         [DataMember(Name = "authFailures")] public int AuthFailures { get; set; }
         [DataMember(Name = "logs")] public List<LogEntry> Logs { get; set; }
     }
@@ -412,6 +556,7 @@ namespace YeLink
         [DataMember(Name = "proxyClientPath")] public string ProxyClientPath { get; set; }
         [DataMember(Name = "clearProxyClient")] public bool? ClearProxyClient { get; set; }
         [DataMember(Name = "restoreKind")] public string RestoreKind { get; set; }
+        [DataMember(Name = "includeOrphanNonAscii")] public bool? IncludeOrphanNonAscii { get; set; }
     }
 
     [DataContract]

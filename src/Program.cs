@@ -96,6 +96,7 @@ namespace YeLink
                 try
                 {
                     using (var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppMeta.ShowWindowEvent))
+                    using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppMeta.ShutdownEvent))
                     using (var daemon = new DaemonCoordinator())
                     {
                         daemon.Start();
@@ -103,11 +104,19 @@ namespace YeLink
 
                         var listener = new Thread(() =>
                         {
+                            var handles = new WaitHandle[] { showEvent, shutdownEvent };
                             while (!form.IsDisposed)
                             {
-                                if (showEvent.WaitOne(500))
+                                int signaled = WaitHandle.WaitAny(handles, 500);
+                                if (signaled == 0 && !form.IsDisposed)
                                 {
-                                    if (!form.IsDisposed) form.BringToForeground();
+                                    form.BringToForeground();
+                                }
+                                else if (signaled == 1 && !form.IsDisposed)
+                                {
+                                    AppLogger.Info("收到新目录实例的温和接管退出信号，正在优雅退出。");
+                                    form.RequestGracefulExit();
+                                    break;
                                 }
                             }
                         }) { IsBackground = true };
@@ -130,10 +139,46 @@ namespace YeLink
             try
             {
                 string line = Path.GetFullPath(exePath) + "|" + AppMeta.Version + "|" + Process.GetCurrentProcess().Id;
-                File.WriteAllText(AppMeta.InstanceMetaPath, line, Encoding.UTF8);
+                FileSafe.AtomicWriteAllText(AppMeta.InstanceMetaPath, line, new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("写入实例元数据失败：" + ex.Message);
+            }
+        }
+
+        private static bool TryReadInstanceMeta(out string path, out string version, out int pid)
+        {
+            path = "";
+            version = "";
+            pid = -1;
+            try
+            {
+                if (!File.Exists(AppMeta.InstanceMetaPath)) return false;
+                string raw = File.ReadAllText(AppMeta.InstanceMetaPath, Encoding.UTF8).Trim();
+                if (string.IsNullOrEmpty(raw)) return false;
+                string[] parts = raw.Split('|');
+                path = parts.Length > 0 ? parts[0].Trim() : "";
+                version = parts.Length > 1 ? parts[1].Trim() : "";
+                if (parts.Length > 2) int.TryParse(parts[2].Trim(), out pid);
+                return !string.IsNullOrEmpty(path) || pid > 0;
             }
             catch
             {
+                return false;
+            }
+        }
+
+        private static bool IsNewerVersion(string candidate, string current)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(current)) return false;
+                return new Version(candidate.Trim()) > new Version(current.Trim());
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -143,63 +188,86 @@ namespace YeLink
             {
                 string curFull = Path.GetFullPath(currentExePath);
                 int curPid = Process.GetCurrentProcess().Id;
-                var others = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(currentExePath));
-                bool tookOver = false;
 
-                foreach (var proc in others)
+                string metaPath;
+                string metaVersion;
+                int metaPid;
+                bool hasMeta = TryReadInstanceMeta(out metaPath, out metaVersion, out metaPid);
+
+                // P1-4：严格只认 instance.meta 记录的常驻 GUI 实例，绝不误杀 --boot-once / --sync-once / --selftest
+                if (!hasMeta || metaPid <= 0 || metaPid == curPid)
                 {
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(metaPath) &&
+                    string.Equals(Path.GetFullPath(metaPath), curFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 同路径实例，走正常唤起窗口
+                    return false;
+                }
+
+                if (IsNewerVersion(metaVersion, AppMeta.Version))
+                {
+                    AppLogger.Info("另一目录正在运行更高版本 YeLink v" + metaVersion + "（PID=" + metaPid + "），不接管，改为唤起其窗口。");
+                    return false;
+                }
+
+                Process proc = null;
+                try
+                {
+                    proc = Process.GetProcessById(metaPid);
+                    if (proc.HasExited) return false;
+                    if (!string.Equals(proc.ProcessName, Path.GetFileNameWithoutExtension(currentExePath), StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppLogger.Info("instance.meta 记录的 PID=" + metaPid + " 已非 YeLink 进程，跳过接管。");
+                        return false;
+                    }
+
+                    string verLabel = string.IsNullOrEmpty(metaVersion) ? "版本未知" : ("v" + metaVersion);
+                    AppLogger.Warn("检测到其他目录的 GUI 实例正在运行（PID=" + proc.Id + "，" + verLabel + "，路径=" + (string.IsNullOrEmpty(metaPath) ? "未知" : metaPath) + "），正由当前版本 v" + AppMeta.Version + " 发起温和接管。");
+
+                    // 1. 优先通过命名事件通知新架构实例真正优雅退出（即便开了缩进托盘也能 200ms 内退出）
                     try
                     {
-                        if (proc.Id == curPid) continue;
-                        string otherPath = "";
-                        try { otherPath = proc.MainModule != null ? proc.MainModule.FileName : ""; } catch { }
-                        if (string.IsNullOrEmpty(otherPath))
+                        using (var sdEvt = EventWaitHandle.OpenExisting(AppMeta.ShutdownEvent))
                         {
-                            otherPath = ReadRecordedInstancePath();
+                            sdEvt.Set();
                         }
-                        if (!string.IsNullOrEmpty(otherPath) &&
-                            string.Equals(Path.GetFullPath(otherPath), curFull, StringComparison.OrdinalIgnoreCase))
-                        {
-                            // 同路径实例，走正常唤起窗口
-                            continue;
-                        }
-
-                        AppLogger.Warn("检测到其他目录的旧版 YeLink 正在运行（PID=" + proc.Id + "，路径=" + (string.IsNullOrEmpty(otherPath) ? "未知" : otherPath) + "），正由当前版本 v" + AppMeta.Version + " 自动接管。");
-                        try { proc.CloseMainWindow(); } catch { }
-                        if (!proc.WaitForExit(800))
-                        {
-                            try { proc.Kill(); proc.WaitForExit(2000); } catch { }
-                        }
-                        tookOver = true;
                     }
                     catch
                     {
+                        // 旧版不支持 ShutdownEvent，回退 CloseMainWindow
+                        try { proc.CloseMainWindow(); } catch { }
                     }
-                    finally
-                    {
-                        try { proc.Dispose(); } catch { }
-                    }
-                }
-                return tookOver;
-            }
-            catch
-            {
-                return false;
-            }
-        }
 
-        private static string ReadRecordedInstancePath()
-        {
-            try
-            {
-                if (!File.Exists(AppMeta.InstanceMetaPath)) return "";
-                string raw = File.ReadAllText(AppMeta.InstanceMetaPath, Encoding.UTF8).Trim();
-                int sep = raw.IndexOf('|');
-                return sep > 0 ? raw.Substring(0, sep) : raw;
+                    if (!proc.WaitForExit(3500))
+                    {
+                        FileSafe.RunWithIoLock(delegate
+                        {
+                            if (!proc.HasExited)
+                            {
+                                AppLogger.Warn("旧 GUI 实例（PID=" + proc.Id + "，" + verLabel + "）在 3.5 秒内未温和退出（可能为旧版缩进托盘模式），已强制结束。");
+                                try { proc.Kill(); proc.WaitForExit(2000); } catch { }
+                            }
+                        });
+                    }
+                    return true;
+                }
+                catch (ArgumentException)
+                {
+                    // PID 已不存在
+                    return false;
+                }
+                finally
+                {
+                    if (proc != null) { try { proc.Dispose(); } catch { } }
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                return "";
+                AppLogger.Warn("接管其他目录实例失败：" + ex.Message);
+                return false;
             }
         }
 
@@ -207,6 +275,8 @@ namespace YeLink
         {
             string tmp = Path.Combine(Path.GetTempPath(), "YeLinkSelfTest_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
+            // P1-2：自检全过程重定向 DataDir 到临时目录，严禁污染用户真实 %LOCALAPPDATA%\YeLink\logs\yelink.log
+            AppMeta.DataDirOverride = tmp;
             try
             {
                 // 1. Per-connection DPAPI encrypt/decrypt & isolation test
@@ -216,17 +286,22 @@ namespace YeLink
                     return 1;
                 }
 
-                // 2. Mojibake detection regression test (must NOT flag normal ASCII key outside phonebook)
+                // 2. Mojibake detection regression test (F-07: empty set MUST return false; orphan Chinese separated from confirmed mojibake)
                 var valid = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Broadband" };
-                if (!ProxyRepairService.IsSuspectedMojibakeKey("瀹藉甫杩炴帴", valid) ||
-                    !ProxyRepairService.IsSuspectedMojibakeKey("锟斤拷锟斤拷", valid) ||
-                    !ProxyRepairService.IsSuspectedMojibakeKey("bad\uFFFDkey", valid) ||
-                    !ProxyRepairService.IsSuspectedMojibakeKey("旧宽带连接", valid) ||
-                    ProxyRepairService.IsSuspectedMojibakeKey("Broadband", valid) ||
-                    ProxyRepairService.IsSuspectedMojibakeKey("OfficeVPN", valid) ||
-                    ProxyRepairService.IsSuspectedMojibakeKey("DefaultConnectionSettings", valid))
+                var emptyValid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!ProxyRepairService.IsConfirmedMojibakeKey("瀹藉甫杩炴帴", valid) ||
+                    !ProxyRepairService.IsConfirmedMojibakeKey("锟斤拷锟斤拷", valid) ||
+                    !ProxyRepairService.IsConfirmedMojibakeKey("bad\uFFFDkey", valid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("旧宽带连接", valid) ||
+                    !ProxyRepairService.IsOrphanNonAsciiKey("旧宽带连接", valid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("旧宽带连接", emptyValid) ||
+                    ProxyRepairService.IsOrphanNonAsciiKey("旧宽带连接", emptyValid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("瀹藉甫杩炴帴", emptyValid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("Broadband", valid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("OfficeVPN", valid) ||
+                    ProxyRepairService.IsConfirmedMojibakeKey("DefaultConnectionSettings", valid))
                 {
-                    Console.Error.WriteLine("FAIL: Mojibake detection regression test");
+                    Console.Error.WriteLine("FAIL: Mojibake & empty-set guard regression test");
                     return 2;
                 }
 
@@ -311,14 +386,20 @@ namespace YeLink
                     return 32;
                 }
 
-                // 3d. Default config + Clone immutability test
+                // 3d. Default config + Clone immutability + F-04 safe default (AutoRescueDeadProxy=false) + F-18 URL sanitize
                 var defCfg = YeLinkConfig.CreateDefault();
                 var clonedCfg = defCfg.Clone();
                 clonedCfg.ConnectionName = "Mutated";
-                if (defCfg.ProxySyncEnabled || !defCfg.AutoRescueDeadProxy || defCfg.ConnectionName == "Mutated")
+                if (defCfg.ProxySyncEnabled || defCfg.AutoRescueDeadProxy || defCfg.ConnectionName == "Mutated")
                 {
-                    Console.Error.WriteLine("FAIL: Default config or Clone immutability test");
+                    Console.Error.WriteLine("FAIL: Default config (AutoRescueDeadProxy must default false) or Clone immutability test");
                     return 33;
+                }
+                if (YeLinkConfig.SanitizeHttpUrl("file:///C:/Windows/win.ini", AppMeta.DefaultDirectProbeUrl) != AppMeta.DefaultDirectProbeUrl ||
+                    YeLinkConfig.SanitizeHttpUrl("https://example.com/probe", AppMeta.DefaultDirectProbeUrl) != "https://example.com/probe")
+                {
+                    Console.Error.WriteLine("FAIL: Probe URL sanitization test");
+                    return 331;
                 }
 
                 // 3e. Dead-proxy port liveness check must reject closed port (IPv4 & IPv6)
@@ -329,14 +410,134 @@ namespace YeLink
                     return 34;
                 }
 
-                // 3f. Old v1.4 config migration test
+                // 3f. Old v1.4 config migration test (P1-3: MUST NOT flip ProxySyncEnabled or AutoRescueDeadProxy)
                 string legacyCfgPath = Path.Combine(tmp, "legacy_config.json");
-                File.WriteAllText(legacyCfgPath, "{\"connectionName\":\"Broadband\",\"proxySyncEnabled\":true,\"autoRescueDeadProxy\":false}", new UTF8Encoding(false));
+                File.WriteAllText(legacyCfgPath, "{\"connectionName\":\"Broadband\",\"proxySyncEnabled\":true,\"autoRescueDeadProxy\":false,\"configVersion\":1}", new UTF8Encoding(false));
                 var migratedCfg = ConfigStore.Load(legacyCfgPath);
-                if (migratedCfg.ProxySyncEnabled || !migratedCfg.AutoRescueDeadProxy || migratedCfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
+                if (!migratedCfg.ProxySyncEnabled || migratedCfg.AutoRescueDeadProxy || migratedCfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
                 {
-                    Console.Error.WriteLine("FAIL: Legacy config migration test");
+                    Console.Error.WriteLine("FAIL: Legacy config migration test (must preserve user toggles without silent flip)");
                     return 35;
+                }
+
+                // 3f1. P0-1 Encoding regression tests:
+                //   (a) Real Windows rasapi32.dll UTF-8 no-BOM (Encoding=1) Chinese phonebook
+                //   (b) Legacy ANSI/GBK (CodePage 936) Chinese phonebook
+                //   (c) U+FFFD write guard must reject corrupted content
+                string utf8Pbk = Path.Combine(tmp, "win_utf8_no_bom.pbk");
+                string utf8CnSection = "[宽带连接]\r\nEncoding=1\r\nType=5\r\nDialParamsUID=112233\r\nDevice=WAN Miniport (PPPOE)\r\n";
+                File.WriteAllBytes(utf8Pbk, new UTF8Encoding(false).GetBytes(utf8CnSection));
+                Encoding detUtf8;
+                string decUtf8 = RasEngine.ReadTextDetectEncoding(utf8Pbk, out detUtf8);
+                if (!decUtf8.Contains("[宽带连接]") || detUtf8.CodePage != 65001)
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 UTF-8 no-BOM (Encoding=1) decode test");
+                    return 353;
+                }
+                if (!RasEngine.CloneEntryToAscii("宽带连接", "Broadband", Path.Combine(tmp, "bak_utf8"), utf8Pbk))
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 UTF-8 no-BOM clone test");
+                    return 354;
+                }
+                string afterUtf8Clone = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(utf8Pbk));
+                if (!afterUtf8Clone.Contains("[宽带连接]") || !afterUtf8Clone.Contains("[Broadband]"))
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 UTF-8 no-BOM clone preservation test");
+                    return 355;
+                }
+
+                Encoding gbkEnc = Encoding.GetEncoding(936);
+                string gbkPbk = Path.Combine(tmp, "legacy_gbk.pbk");
+                string gbkCnSection = "[宽带连接]\r\nEncoding=0\r\nType=5\r\nDialParamsUID=445566\r\nDevice=WAN Miniport (PPPOE)\r\n";
+                byte[] gbkOrigBytes = gbkEnc.GetBytes(gbkCnSection);
+                File.WriteAllBytes(gbkPbk, gbkOrigBytes);
+                Encoding detGbk;
+                string decGbk = RasEngine.ReadTextDetectEncoding(gbkPbk, out detGbk);
+                if (!decGbk.Contains("[宽带连接]") || detGbk.CodePage != Encoding.Default.CodePage)
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 Legacy ANSI/GBK fallback decode test");
+                    return 356;
+                }
+                if (!RasEngine.CloneEntryToAscii("宽带连接", "Broadband", Path.Combine(tmp, "bak_gbk"), gbkPbk))
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 Legacy ANSI/GBK clone test");
+                    return 357;
+                }
+                string afterGbkClone = gbkEnc.GetString(File.ReadAllBytes(gbkPbk));
+                if (!afterGbkClone.Contains("[宽带连接]") || !afterGbkClone.Contains("[Broadband]") || afterGbkClone.IndexOf('\uFFFD') >= 0)
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 Legacy ANSI/GBK byte preservation test");
+                    return 358;
+                }
+
+                // U+FFFD write guard test
+                string guardPbk = Path.Combine(tmp, "guard.pbk");
+                File.WriteAllText(guardPbk, "[Safe]\r\nType=5\r\n", new UTF8Encoding(false));
+                bool fffdBlocked = false;
+                try
+                {
+                    RasEngine.WritePhonebookTextSafe(guardPbk, "[Bad\uFFFDName]\r\nType=5\r\n", new UTF8Encoding(false));
+                }
+                catch (InvalidOperationException)
+                {
+                    fffdBlocked = true;
+                }
+                if (!fffdBlocked || File.ReadAllText(guardPbk, Encoding.UTF8) != "[Safe]\r\nType=5\r\n")
+                {
+                    Console.Error.WriteLine("FAIL: P0-1 U+FFFD write guard test");
+                    return 359;
+                }
+
+                // GBK unencodable char lossless upgrade test (must NOT silently turn into '?')
+                string gbkUpgradePbk = Path.Combine(tmp, "gbk_upgrade.pbk");
+                RasEngine.WritePhonebookTextSafe(gbkUpgradePbk, "[宽带连接•★]\r\nType=5\r\n", gbkEnc);
+                string upgradedBack = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(gbkUpgradePbk));
+                if (!upgradedBack.Contains("•") || upgradedBack.Contains("?"))
+                {
+                    Console.Error.WriteLine("FAIL: GBK lossless UTF-8 upgrade guard test");
+                    return 360;
+                }
+
+                // 3f2. F-06 phonebook merge-restore regression test (MUST preserve newer connections & byte-copy .before-restore!)
+                string bakPbk = Path.Combine(tmp, "merge_bak.pbk");
+                string curPbk = Path.Combine(tmp, "merge_cur.pbk");
+                File.WriteAllBytes(bakPbk, gbkEnc.GetBytes("[老校园网]\r\nType=5\r\nDialParamsUID=1001\r\n"));
+                byte[] curPbkOrigBytes = gbkEnc.GetBytes("[新实验室]\r\nType=5\r\nDialParamsUID=2002\r\n");
+                File.WriteAllBytes(curPbk, curPbkOrigBytes);
+                int preservedCnt = RasEngine.MergeRestorePhonebook(bakPbk, curPbk);
+                string mergedGbkText = gbkEnc.GetString(File.ReadAllBytes(curPbk));
+                var mergedEntries = RasEngine.ParsePhonebookText(mergedGbkText, curPbk, false);
+                byte[] beforeRestoreBytes = File.ReadAllBytes(curPbk + ".before-restore");
+                bool exactBeforeCopy = beforeRestoreBytes.Length == curPbkOrigBytes.Length;
+                for (int bi = 0; exactBeforeCopy && bi < beforeRestoreBytes.Length; bi++)
+                {
+                    if (beforeRestoreBytes[bi] != curPbkOrigBytes[bi]) exactBeforeCopy = false;
+                }
+                if (preservedCnt != 1 ||
+                    !mergedEntries.Exists(e => e.Name == "老校园网") ||
+                    !mergedEntries.Exists(e => e.Name == "新实验室") ||
+                    !exactBeforeCopy)
+                {
+                    Console.Error.WriteLine("FAIL: F-06 + P0-1 GBK MergeRestorePhonebook & byte-copy backup test");
+                    return 351;
+                }
+
+                // 3f3. F-13 backup pruning regression test (MUST keep oldest baseline + daily first + latest 20)
+                string pruneRoot = Path.Combine(tmp, "prune_test");
+                Directory.CreateDirectory(pruneRoot);
+                for (int idx = 1; idx <= 28; idx++)
+                {
+                    string day = idx <= 5 ? "20261129" : (idx <= 12 ? "20261130" : "20261201");
+                    string name = day + "_" + idx.ToString("D6");
+                    Directory.CreateDirectory(Path.Combine(pruneRoot, name));
+                }
+                ProxyRepairService.PruneOldBackups(20, pruneRoot);
+                if (!Directory.Exists(Path.Combine(pruneRoot, "20261129_000001")) ||
+                    !Directory.Exists(Path.Combine(pruneRoot, "20261130_000006")) ||
+                    !Directory.Exists(Path.Combine(pruneRoot, "20261201_000028")))
+                {
+                    Console.Error.WriteLine("FAIL: F-13 PruneOldBackups baseline/daily retention test");
+                    return 352;
                 }
 
                 // 3g. Wired-only auto physical adapter check (must NOT treat Wi-Fi Up as wired Ethernet ready)
@@ -371,15 +572,21 @@ namespace YeLink
                     }
                 }
 
-                // 5. Verify UI assets exist next to executable
+                // 5. Verify UI assets exist next to executable & P1-2 selftest log isolation
                 string uiHtml = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ui", "index.html");
                 if (!File.Exists(uiHtml))
                 {
                     Console.Error.WriteLine("FAIL: Missing ui/index.html at " + uiHtml);
                     return 5;
                 }
+                string isolatedLog = Path.Combine(tmp, "logs", "yelink.log");
+                if (!File.Exists(isolatedLog))
+                {
+                    Console.Error.WriteLine("FAIL: P1-2 selftest log isolation check (expected log inside temp dir)");
+                    return 51;
+                }
 
-                Console.WriteLine("SELFTEST PASS (v" + AppMeta.Version + "): DPAPI-Isolation + Mojibake + CloneUIDReset + PostDeleteIndependence + LegacyUIDRepair + VpnFilter + WiredOnlyGuard + CloneImmutability + Snapshot + UIAssets");
+                Console.WriteLine("SELFTEST PASS (v" + AppMeta.Version + "): DPAPI-3State + MojibakeEmptyGuard + CloneUIDReset + UTF8NoBomPbk + LegacyGbkPbk + UfffdWriteGuard + MergeRestoreByteCopy + SafeMigration + LogIsolation + BackupRetention + WiredOnlyGuard + Snapshot + UIAssets");
                 return 0;
             }
             catch (Exception ex)
@@ -389,6 +596,7 @@ namespace YeLink
             }
             finally
             {
+                AppMeta.DataDirOverride = null;
                 try { Directory.Delete(tmp, true); } catch { }
             }
         }

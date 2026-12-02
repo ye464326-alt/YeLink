@@ -85,13 +85,16 @@ namespace YeLink
 
                 try
                 {
-                    string path = LogFilePath;
-                    if (File.Exists(path) && new FileInfo(path).Length >= MaxFileBytes)
+                    FileSafe.TryRunWithNamedMutex(AppMeta.LogMutex, 500, delegate
                     {
-                        Rotate(path);
-                    }
-                    string line = string.Format("[{0}] [{1,-5}] {2}{3}", fullTime, level, clean, Environment.NewLine);
-                    File.AppendAllText(path, line, Encoding.UTF8);
+                        string path = LogFilePath;
+                        if (File.Exists(path) && new FileInfo(path).Length >= MaxFileBytes)
+                        {
+                            Rotate(path);
+                        }
+                        string line = string.Format("[{0}] [{1,-5}] {2}{3}", fullTime, level, clean, Environment.NewLine);
+                        File.AppendAllText(path, line, Encoding.UTF8);
+                    });
                 }
                 catch
                 {

@@ -206,12 +206,27 @@ namespace YeLink
             }
         }
 
-        public static void Uninstall()
+        public static bool Uninstall()
         {
             string err;
-            RunSchtasksFull("/Delete /TN \"" + AppMeta.TaskName + "\" /F", out err);
+            int code = RunSchtasksFull("/Delete /TN \"" + AppMeta.TaskName + "\" /F", out err);
             InvalidateCache();
-            AppLogger.Info("已取消开机自启任务 " + AppMeta.TaskName + "。");
+
+            bool stillInstalled;
+            string detail;
+            bool mismatch;
+            string cmdPath;
+            Inspect(null, out stillInstalled, out detail, out mismatch, out cmdPath);
+
+            if (code == 0 || !stillInstalled)
+            {
+                AppLogger.Info("已取消开机自启任务 " + AppMeta.TaskName + "。");
+                return true;
+            }
+
+            string failMsg = "取消开机自启任务失败（退出码 " + code + "）：" + (string.IsNullOrWhiteSpace(err) ? "计划任务仍存在" : err.Trim());
+            AppLogger.Error(failMsg);
+            throw new InvalidOperationException(failMsg);
         }
 
         /// <summary>
@@ -256,16 +271,30 @@ namespace YeLink
                     string oldFull = string.IsNullOrWhiteSpace(oldTarget) ? "" : Path.GetFullPath(oldTarget);
                     if (!string.Equals(curFull, oldFull, StringComparison.OrdinalIgnoreCase))
                     {
+                        // 修改快捷方式前先备份旧目标记录与原 .lnk 文件，保留可追溯恢复路径
+                        try
+                        {
+                            string recPath = Path.Combine(AppMeta.DataDir, "shortcut_previous_target.txt");
+                            FileSafe.AtomicWriteAllText(recPath, DateTime.Now.ToString("o") + "|" + (oldTarget ?? ""), new UTF8Encoding(false));
+                            string bakLnk = Path.Combine(AppMeta.DataDir, "YeLink 同步代理.lnk.bak");
+                            File.Copy(lnkPath, bakLnk, true);
+                        }
+                        catch (Exception bakEx)
+                        {
+                            AppLogger.Warn("备份旧桌面快捷方式失败（将继续校验后更新）：" + bakEx.Message);
+                        }
+
                         scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { currentExePath });
                         scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(currentExePath) });
                         scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
-                        AppLogger.Info("检测到桌面快捷方式「YeLink 同步代理」指向旧路径（" + oldTarget + "），已自动更新为当前版本。");
+                        AppLogger.Info("检测到桌面快捷方式「YeLink 同步代理」指向旧路径（" + oldTarget + "），已备份旧目标并更新为当前版本。");
                         repairedAny = true;
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                AppLogger.Warn("检查或更新桌面快捷方式失败：" + ex.Message);
             }
 
             return repairedAny;
@@ -298,9 +327,22 @@ namespace YeLink
             };
             using (Process p = Process.Start(psi))
             {
+                if (p == null)
+                {
+                    outText = "";
+                    err = "无法启动 schtasks.exe";
+                    return -1;
+                }
                 var tOut = System.Threading.Tasks.Task.Factory.StartNew(() => p.StandardOutput.ReadToEnd());
                 var tErr = System.Threading.Tasks.Task.Factory.StartNew(() => p.StandardError.ReadToEnd());
-                p.WaitForExit(15000);
+                bool exited = p.WaitForExit(15000);
+                if (!exited)
+                {
+                    try { p.Kill(); } catch { }
+                    outText = "";
+                    err = "schtasks.exe 执行超时（15s）";
+                    return -1;
+                }
                 System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { tOut, tErr }, 3000);
                 outText = tOut.IsCompleted && !tOut.IsFaulted ? tOut.Result : "";
                 err = tErr.IsCompleted && !tErr.IsFaulted ? tErr.Result : "";

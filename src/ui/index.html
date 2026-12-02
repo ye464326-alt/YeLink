@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YeLink</title>
-  <link rel="stylesheet" href="styles.css?v=1.6.0" />
+  <link rel="stylesheet" href="styles.css?v=1.6.1" />
 </head>
 <body>
   <div class="shell">
@@ -26,7 +26,7 @@
           <circle cx="128" cy="128" r="11" fill="#A7F3D0"/>
         </svg>
         <span class="brand-name">YeLink</span>
-        <span class="brand-ver num" id="brand-version">v1.6</span>
+        <span class="brand-ver num" id="brand-version">v1.6.1</span>
       </div>
 
       <nav class="seg-nav" aria-label="功能分区">
@@ -63,6 +63,7 @@
               <button class="step-chip" id="step-2" type="button" data-step="cred">2 绑定凭据</button>
               <span class="step-arrow">›</span>
               <button class="step-chip" id="step-3" type="button" data-step="boot">3 开机直连</button>
+              <button class="onboard-dismiss" id="btn-dismiss-onboard" type="button" title="不再显示快速上手引导" aria-label="关闭快速上手引导">×</button>
             </div>
           </div>
 
@@ -145,11 +146,11 @@
               </div>
 
               <div class="mode-pair" role="radiogroup" aria-label="开机模式">
-                <button class="mode-tile active" id="mode-oneshot" type="button" data-mode="oneshot">
+                <button class="mode-tile active" id="mode-oneshot" type="button" role="radio" aria-checked="true" data-mode="oneshot">
                   <div class="mode-name">拨完即退</div>
                   <div class="mode-desc">不挂托盘 · 零常驻</div>
                 </button>
-                <button class="mode-tile" id="mode-daemon" type="button" data-mode="daemon">
+                <button class="mode-tile" id="mode-daemon" type="button" role="radio" aria-checked="false" data-mode="daemon">
                   <div class="mode-name">托盘守护</div>
                   <div class="mode-desc">断线自动重连 · 后台守护</div>
                 </button>
@@ -227,7 +228,7 @@
             </div>
 
             <div class="util-actions">
-              <button class="g-outline-btn" id="btn-probe-net" type="button">测出口</button>
+              <button class="g-outline-btn" id="btn-probe-net" type="button" title="仅点击时外连探测地址（默认 msftconnecttest.com 与 cloudflare.com，可在 config.json 自定义）">测出口</button>
               <button class="g-outline-btn" id="btn-copy-diag" type="button">复制诊断卡</button>
               <button class="g-danger-btn" id="btn-rescue-proxy" type="button">死代理救网</button>
             </div>
@@ -378,8 +379,8 @@
                 <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3l6.5 3.2v4.3c0 3.5-2.6 6-6.5 7-3.9-1-6.5-3.5-6.5-7V6.2L10 3z"/><path d="M10 7.5v3.2M10 13.3h.01"/></svg>
               </div>
               <div class="g-row-body">
-                <div class="g-row-title">死代理自动恢复直连</div>
-                <div class="g-row-sub">默认开启 · 检测到失效代理端口时自动切回直连，防无网络</div>
+                <div class="g-row-title">死代理自动恢复直连（可选）</div>
+                <div class="g-row-sub">默认关闭 · 开启后连续 15 秒端口未监听才切回直连，并完整备份原设置可一键还原</div>
               </div>
               <input id="chk-auto-rescue" type="checkbox" class="g-switch" />
             </label>
@@ -399,7 +400,7 @@
                 <div class="g-row">
                   <div class="g-row-body">
                     <div class="g-row-title">免常驻桌面快捷方式</div>
-                    <div class="g-row-sub">桌面生成「YeLink 同步代理」图标，双击 0.2 秒静默同步</div>
+                    <div class="g-row-sub">桌面生成「YeLink 同步代理」图标，双击静默同步后自动退出</div>
                   </div>
                   <button class="g-tonal-btn" id="btn-desktop-shortcut" type="button">生成到桌面</button>
                 </div>
@@ -429,7 +430,7 @@
                 <label class="g-row g-row-clickable">
                   <div class="g-row-body">
                     <div class="g-row-title">关闭窗口时缩进托盘</div>
-                    <div class="g-row-sub">关闭后点右上角 × 直接彻底退出</div>
+                    <div class="g-row-sub">开启后点右上角 × 缩进右下角托盘继续守护；关闭则直接彻底退出</div>
                   </div>
                   <input id="chk-min-tray" type="checkbox" class="g-switch" />
                 </label>
@@ -450,6 +451,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=1.6.0"></script>
+  <script src="app.js?v=1.6.1"></script>
 </body>
 </html>

@@ -68,8 +68,9 @@ namespace YeLink
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                AppLogger.Warn("通过 WMI 查询物理硬件网卡列表失败，将回退到关键词识别：" + ex.Message);
             }
             return set;
         }
@@ -134,8 +135,9 @@ namespace YeLink
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                AppLogger.Warn("通过 WMI 查询其他物理网卡联网状态失败：" + ex.Message);
             }
             return false;
         }
