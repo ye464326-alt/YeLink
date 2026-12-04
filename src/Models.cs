@@ -12,7 +12,7 @@ namespace YeLink
     public static class AppMeta
     {
         public const string AppName = "YeLink";
-        public const string Version = "1.6.2";
+        public const string Version = "1.7.0";
         public const string TaskName = "YeLink-AutoDial";
         public const string SingleInstanceMutex = "Local\\YeLink_App_Mutex_v1";
         public const string IoBusyMutex = "Local\\YeLink_IoBusy_Mutex_v1";
@@ -626,6 +626,7 @@ namespace YeLink
     [DataContract]
     public class RpcResponse
     {
+        [DataMember(Name = "backups", EmitDefaultValue = false)] public List<BackupEntryInfo> Backups { get; set; }
         [DataMember(Name = "id")] public string Id { get; set; }
         [DataMember(Name = "ok")] public bool Ok { get; set; }
         [DataMember(Name = "message")] public string Message { get; set; }

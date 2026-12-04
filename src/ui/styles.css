@@ -6,8 +6,8 @@
   --border-strong: #cfc8bc;
   --ink: #14171a;
   --ink-2: #555b65;
-  --ink-3: #6f7680;
-  --jade: #008966;
+  --ink-3: #565e68;
+  --jade: #007355;
   --jade-hover: #007054;
   --jade-tint: rgba(0, 137, 102, 0.11);
   --amber: #d46a1f;
@@ -193,7 +193,7 @@ html, body {
   background: var(--panel);
   color: var(--ink);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 4px 11px;
   border-radius: 99px;
@@ -253,7 +253,7 @@ html, body {
   border-radius: 99px;
   background: var(--jade-tint);
   color: var(--jade);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
   margin-bottom: 6px;
 }
@@ -329,7 +329,7 @@ html, body {
 .node-led.error { background: var(--crimson); }
 
 .node-name { font-size: 13px; font-weight: 700; line-height: 1.2; }
-.node-sub { font-size: 11.5px; color: var(--ink-2); margin-top: 1px; }
+.node-sub { font-size: 12px; color: var(--ink-2); margin-top: 1px; }
 
 .cable-span { height: 16px; display: flex; align-items: center; }
 .wire-svg { width: 100%; height: 16px; }
@@ -379,7 +379,7 @@ html, body {
 }
 
 .mini-switch-wrap { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
-.mini-lbl { font-size: 11.5px; color: var(--ink-2); }
+.mini-lbl { font-size: 12px; color: var(--ink-2); }
 
 .mode-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .mode-tile {
@@ -399,7 +399,7 @@ html, body {
   border-color: var(--jade);
 }
 .mode-name { font-size: 13px; font-weight: 700; }
-.mode-desc { font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+.mode-desc { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
 
 .verdict-well {
   padding: 11px 13px;
@@ -422,7 +422,7 @@ html, body {
 }
 
 .foot-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ink-3);
   white-space: nowrap;
   overflow: hidden;
@@ -460,9 +460,9 @@ html, body {
   padding: 18px 22px;
 }
 .meter-right { text-align: right; }
-.meter-label { font-size: 11.5px; color: var(--ink-3); font-weight: 600; }
+.meter-label { font-size: 12px; color: var(--ink-3); font-weight: 600; }
 .meter-val { font-size: 16px; font-weight: 800; margin-top: 3px; }
-.meter-meta { font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+.meter-meta { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
 .meter-bridge {
   display: flex;
   flex-direction: column;
@@ -472,7 +472,7 @@ html, body {
   border-left: 1px solid var(--border);
   border-right: 1px solid var(--border);
 }
-.sync-badge { font-size: 11.5px; font-weight: 700; color: var(--jade); }
+.sync-badge { font-size: 12px; font-weight: 700; color: var(--jade); }
 .sync-badge.warn { color: var(--amber); }
 .sync-badge.error { color: var(--crimson); }
 
@@ -565,7 +565,7 @@ html, body {
 
 .g-row-body { flex: 1; min-width: 0; }
 .g-row-title { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.25; }
-.g-row-sub { font-size: 11.5px; color: var(--ink-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.g-row-sub { font-size: 12px; color: var(--ink-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .g-row-ctrl { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
 
 .g-select {
@@ -637,13 +637,13 @@ html, body {
 }
 .g-cred-inputs {
   display: grid;
-  grid-template-columns: 1fr 1fr auto auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto auto;
   gap: 8px;
   align-items: center;
 }
 .g-cred-tip {
   margin-top: 7px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ink-2);
 }
 .g-inline-create {
@@ -695,7 +695,7 @@ html, body {
 .g-btn-xs {
   height: 25px;
   padding: 0 10px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 /* Material 3 Switches */
@@ -752,7 +752,7 @@ html, body {
 .g-row-actions > :last-child { margin-left: auto; }
 .delay-inline { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
 
-.inline-tools { display: flex; align-items: center; gap: 12px; }
+.inline-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .text-btn {
   border: none;
   background: transparent;
@@ -766,15 +766,79 @@ html, body {
 .text-btn:hover:not(:disabled) { text-decoration: underline; }
 .text-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
+.hero-meta {
+  margin-top: 6px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+.quiet-status { color: var(--jade); }
+[hidden] { display: none !important; }
+
+:where(button, input, select, summary, [role="tabpanel"]):focus-visible {
+  outline: 2px solid var(--jade);
+  outline-offset: 3px;
+}
+.g-select:focus-visible, .g-pill-input:focus-visible {
+  outline: 2px solid var(--jade);
+  outline-offset: 2px;
+}
+button[data-armed="1"] {
+  outline: 1px solid var(--amber);
+  outline-offset: 2px;
+}
+button[data-armed="1"]:focus-visible { outline-width: 2px; }
+
+.backup-history {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.backup-history summary { cursor: pointer; font-weight: 600; }
+.backup-list { margin-top: 8px; }
+.backup-row {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.backup-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.backup-tags + .backup-tags { margin-top: 4px; }
+
+.quiet-controls, .quiet-time, .quiet-reset, .log-toolbar, .log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.quiet-controls { color: var(--ink-2); font-size: 12px; }
+.quiet-reset input { accent-color: var(--jade); }
+.log-toolbar { margin-bottom: 8px; }
+.log-filters [aria-pressed="true"] {
+  background: var(--jade-tint);
+  border-color: var(--jade);
+  color: var(--jade);
+}
+.clipboard-field { position: fixed; opacity: 0; }
+
 .log-box {
-  max-height: 150px;
+  max-height: 220px;
   overflow-y: auto;
   padding: 10px 14px;
   border-radius: 16px;
   border: 1px solid var(--border);
   background: var(--panel);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   user-select: text;
 }
 .log-line { display: grid; grid-template-columns: 58px 46px 1fr; gap: 6px; padding: 2px 0; }

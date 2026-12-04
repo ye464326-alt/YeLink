@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YeLink</title>
-  <link rel="stylesheet" href="styles.css?v=1.6.2" />
+  <link rel="stylesheet" href="styles.css?v=1.7.0" />
 </head>
 <body>
   <div class="shell">
@@ -26,23 +26,23 @@
           <circle cx="128" cy="128" r="11" fill="#A7F3D0"/>
         </svg>
         <span class="brand-name">YeLink</span>
-        <span class="brand-ver num" id="brand-version">v1.6.2</span>
+        <span class="brand-ver num" id="brand-version">v1.7.0</span>
       </div>
 
-      <nav class="seg-nav" aria-label="功能分区">
-        <button class="seg-btn active" data-tab="home" type="button">主页</button>
-        <button class="seg-btn" data-tab="proxy" type="button">
+      <nav class="seg-nav" role="tablist" aria-label="功能分区">
+        <button class="seg-btn active" data-tab="home" id="tab-home" role="tab" aria-selected="true" aria-controls="view-home" tabindex="0" type="button">主页</button>
+        <button class="seg-btn" data-tab="proxy" id="tab-proxy" role="tab" aria-selected="false" aria-controls="view-proxy" tabindex="-1" type="button">
           代理修护
           <span class="seg-dot" id="dot-tab-proxy"></span>
         </button>
-        <button class="seg-btn" data-tab="settings" type="button">设置</button>
+        <button class="seg-btn" data-tab="settings" id="tab-settings" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" type="button">设置</button>
       </nav>
 
       <div class="top-tools">
-        <button class="tool-btn" id="btn-refresh" type="button" title="刷新状态">
+        <button class="tool-btn" id="btn-refresh" aria-label="刷新状态" type="button" title="刷新状态">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3"/><path d="M16.5 3.8v3.5H13"/></svg>
         </button>
-        <button class="tool-btn" id="btn-theme" type="button" title="切换浅色 / 深色">
+        <button class="tool-btn" id="btn-theme" aria-label="切换浅色或深色" type="button" title="切换浅色 / 深色">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.5v1.6M10 15.9v1.6M2.5 10h1.6M15.9 10h1.6M4.8 4.8l1.1 1.1M14.1 14.1l1.1 1.1M15.2 4.8l-1.1 1.1M5.9 14.1l-1.1 1.1"/></svg>
         </button>
       </div>
@@ -52,7 +52,7 @@
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
       <!-- TAB 1: HOME (Material You Unified Signal Console) -->
-      <section class="view active" id="view-home">
+      <section class="view active" id="view-home" role="tabpanel" aria-labelledby="tab-home" tabindex="0">
         <div class="canvas-col">
           <!-- Auto-Hiding New-User 3-Step Onboarding Strip -->
           <div class="onboard-bar" id="onboard-bar" style="display:none;">
@@ -77,6 +77,8 @@
                 </div>
                 <h1 class="hero-title" id="home-headline">正在读取校园网链路…</h1>
                 <div class="hero-sub num" id="home-subline">—</div>
+                <div class="hero-meta num" id="home-session-stats" hidden></div>
+                <div class="hero-meta quiet-status" id="home-quiet-hours" hidden></div>
               </div>
               <div class="hero-actions">
                 <button class="g-tonal-btn hero-aux-btn" id="btn-launch-proxy" type="button" style="display:none;">启动代理并同步</button>
@@ -141,7 +143,7 @@
                 </div>
                 <label class="mini-switch-wrap">
                   <span class="mini-lbl num" id="home-autostart-lbl">未开启</span>
-                  <input id="home-chk-autostart" type="checkbox" class="g-switch g-switch-sm" />
+                  <input id="home-chk-autostart" aria-label="开机直连" type="checkbox" role="switch" class="g-switch g-switch-sm" />
                 </label>
               </div>
 
@@ -150,7 +152,7 @@
                   <div class="mode-name">拨完即退</div>
                   <div class="mode-desc">不挂托盘 · 零常驻</div>
                 </button>
-                <button class="mode-tile" id="mode-daemon" type="button" role="radio" aria-checked="false" data-mode="daemon">
+                <button class="mode-tile" id="mode-daemon" tabindex="-1" type="button" role="radio" aria-checked="false" data-mode="daemon">
                   <div class="mode-name">托盘守护</div>
                   <div class="mode-desc">断线自动重连 · 后台守护</div>
                 </button>
@@ -180,13 +182,13 @@
 
               <div class="m3-card-foot">
                 <button class="text-btn" id="btn-goto-proxy" type="button">代理修护 →</button>
-                <button class="g-filled-btn" id="btn-home-fix" type="button">测连通</button>
+                <button class="g-filled-btn" id="btn-home-fix" type="button" title="查看出口探测并确认外连">测出口</button>
               </div>
             </div>
           </div>
 
           <!-- Conditional Alert Strip -->
-          <div class="alert-strip" id="home-alert" style="display:none;">
+          <div class="alert-strip" id="home-alert" role="alert" style="display:none;">
             <span class="node-led warn"></span>
             <span class="alert-text" id="home-alert-text"></span>
             <button class="g-tonal-btn" id="home-alert-btn" type="button"></button>
@@ -195,7 +197,7 @@
       </section>
 
       <!-- TAB 2: PROXY REPAIR (Unified Material 3 Style) -->
-      <section class="view" id="view-proxy">
+      <section class="view" id="view-proxy" role="tabpanel" aria-labelledby="tab-proxy" tabindex="0">
         <div class="canvas-col">
           <!-- Symmetrical Dual-Meter Card -->
           <div class="m3-card meter-card">
@@ -221,14 +223,14 @@
           <div class="m3-pill-bar">
             <div class="migrate-inline" id="migrate-box">
               <span class="util-label">中文宽带迁移</span>
-              <select id="sel-migrate-src" class="g-select g-select-sm"></select>
+              <select id="sel-migrate-src" aria-label="迁移来源宽带" class="g-select g-select-sm"></select>
               <span class="arrow-sep">→</span>
-              <input id="inp-migrate-dst" class="g-pill-input num" type="text" value="Broadband" />
+              <input id="inp-migrate-dst" aria-label="迁移目标宽带名称" class="g-pill-input num" type="text" value="Broadband" />
               <button class="g-tonal-btn" id="btn-migrate" type="button">备份迁移</button>
             </div>
 
             <div class="util-actions">
-              <button class="g-outline-btn" id="btn-probe-net" type="button" title="仅点击时外连探测地址（默认 msftconnecttest.com 与 cloudflare.com，可在 config.json 自定义）">测出口</button>
+              <button class="g-outline-btn" id="btn-probe-net" type="button" title="确认后访问配置中的探测地址">测出口</button>
               <button class="g-outline-btn" id="btn-copy-diag" type="button">复制诊断卡</button>
               <button class="g-danger-btn" id="btn-rescue-proxy" type="button">死代理救网</button>
             </div>
@@ -247,11 +249,16 @@
               <span class="m3-card-title">注册表 Connections 明细</span>
               <div class="inline-tools">
                 <span class="foot-meta num" id="backup-status"></span>
+                <button class="g-tonal-btn" id="btn-create-backup" type="button">立即备份</button>
                 <button class="text-btn" id="btn-clean-mojibake" type="button">清理乱码</button>
                 <button class="text-btn" id="btn-restore-pbk" type="button" style="display:none;">回滚迁移备份</button>
                 <button class="text-btn" id="btn-restore-backup" type="button">回滚备份</button>
               </div>
             </div>
+            <details class="backup-history" id="backup-history">
+              <summary>历史备份列表</summary>
+              <div id="backup-list" class="backup-list"></div>
+            </details>
             <div class="table-scroll">
               <table class="data-table">
                 <thead>
@@ -270,7 +277,7 @@
       </section>
 
       <!-- TAB 3: SETTINGS (Google Material 3 Clean Single-Column) -->
-      <section class="view" id="view-settings">
+      <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
         <div class="g-settings">
           <div class="g-section-label">宽带与账号</div>
           <div class="g-card">
@@ -283,14 +290,14 @@
                 <div class="g-row-sub">已过滤 VPN，仅选用 PPPoE 本地宽带</div>
               </div>
               <div class="g-row-ctrl">
-                <select id="sel-connection" class="g-select"></select>
-                <button class="g-tonal-btn" id="btn-create-broadband" type="button">新建</button>
+                <select id="sel-connection" aria-label="宽带连接" class="g-select"></select>
+                <button class="g-tonal-btn" id="btn-create-broadband" aria-controls="create-conn-form" aria-expanded="false" type="button">新建</button>
               </div>
             </div>
 
             <form class="g-cred-editor" id="create-conn-form" style="display:none;">
               <div class="g-inline-create">
-                <input id="inp-new-conn" class="g-pill-input g-pill-full num" type="text" autocomplete="off" value="Broadband" placeholder="纯英文宽带名（如 Broadband）" />
+                <input id="inp-new-conn" aria-label="新建宽带名称" class="g-pill-input g-pill-full num" type="text" autocomplete="off" value="Broadband" placeholder="纯英文宽带名（如 Broadband）" />
                 <button class="g-filled-btn" type="submit" id="btn-confirm-create">创建</button>
                 <button class="g-outline-btn" type="button" id="btn-cancel-create">取消</button>
               </div>
@@ -311,14 +318,15 @@
               </div>
               <div class="g-row-ctrl">
                 <button class="g-tonal-btn" id="btn-import-sys-cred" type="button">一键读取</button>
-                <button class="g-outline-btn" id="btn-toggle-cred-edit" type="button">修改</button>
+                <button class="g-outline-btn" id="btn-toggle-cred-edit" aria-controls="dial-form" aria-expanded="false" type="button">修改</button>
               </div>
             </div>
 
             <form class="g-cred-editor" id="dial-form" style="display:none;">
               <div class="g-cred-inputs">
-                <input id="inp-username" class="g-pill-input g-pill-full num" type="text" autocomplete="off" placeholder="宽带账号" />
-                <input id="inp-password" class="g-pill-input g-pill-full" type="password" autocomplete="off" placeholder="宽带密码（独立加密保存）" />
+                <input id="inp-username" aria-label="宽带账号" class="g-pill-input g-pill-full num" type="text" autocomplete="off" placeholder="宽带账号" />
+                <input id="inp-password" aria-label="宽带密码" class="g-pill-input g-pill-full" type="password" autocomplete="off" placeholder="宽带密码（独立加密保存）" />
+                <button class="g-outline-btn" id="btn-toggle-password" type="button" aria-label="显示或隐藏密码" aria-pressed="false">显示</button>
                 <button class="g-filled-btn" type="submit" id="btn-save-settings">保存</button>
                 <button class="g-danger-btn" type="button" id="btn-clear-cred" style="display:none;">清除</button>
               </div>
@@ -334,7 +342,8 @@
                 <div class="g-row-sub">已忽略代理虚拟 TUN 网卡</div>
               </div>
               <div class="g-row-ctrl">
-                <select id="sel-adapter" class="g-select"></select>
+                <select id="sel-adapter" aria-label="绑定有线网卡" class="g-select"></select>
+                <button class="g-tonal-btn" id="btn-reset-adapter" type="button" hidden>恢复自动选择</button>
               </div>
             </div>
           </div>
@@ -349,8 +358,26 @@
                 <div class="g-row-title">掉线自动重连</div>
                 <div class="g-row-sub">防 633 端口卡死 · 校园网假 691 冷却宽容</div>
               </div>
-              <input id="chk-autodial" type="checkbox" class="g-switch" />
+              <input id="chk-autodial" type="checkbox" role="switch" class="g-switch" />
             </label>
+            <label class="g-row g-row-clickable">
+              <div class="g-row-body">
+                <div class="g-row-title">夜间静默免打扰</div>
+                <div class="g-row-sub">宿舍夜间断网时段暂停自动重拨，避免反复 691 锁号</div>
+              </div>
+              <input id="chk-quiet-hours" type="checkbox" role="switch" class="g-switch" />
+            </label>
+            <div class="g-row quiet-controls" id="quiet-controls" hidden>
+              <div class="quiet-time">
+                <input id="inp-quiet-start" class="g-pill-input num" type="time" aria-label="静默开始时间" value="23:30" required />
+                <span>至</span>
+                <input id="inp-quiet-end" class="g-pill-input num" type="time" aria-label="静默结束时间" value="06:00" required />
+              </div>
+              <label class="quiet-reset">
+                <input id="chk-auto-reset-691" type="checkbox" checked />
+                静默结束或休眠唤醒后自动解除 691 暂停
+              </label>
+            </div>
 
             <label class="g-row g-row-clickable">
               <div class="g-row-icon">
@@ -360,7 +387,7 @@
                 <div class="g-row-title">连 Wi-Fi 或热点时跳过拨号</div>
                 <div class="g-row-sub">仅检测真实物理网卡联网状态</div>
               </div>
-              <input id="chk-skip-other" type="checkbox" class="g-switch" />
+              <input id="chk-skip-other" type="checkbox" role="switch" class="g-switch" />
             </label>
 
             <label class="g-row g-row-clickable">
@@ -371,7 +398,7 @@
                 <div class="g-row-title">宽带代理同步（可选）</div>
                 <div class="g-row-sub">默认关闭以保证本地宽带直连；仅用本地代理软件时开启</div>
               </div>
-              <input id="chk-proxysync" type="checkbox" class="g-switch" />
+              <input id="chk-proxysync" type="checkbox" role="switch" class="g-switch" />
             </label>
 
             <label class="g-row g-row-clickable">
@@ -382,7 +409,7 @@
                 <div class="g-row-title">死代理自动恢复直连（可选）</div>
                 <div class="g-row-sub">默认关闭 · 连续确认当前宽带的代理路径全部失效时，先备份，再将该宽带切回直连</div>
               </div>
-              <input id="chk-auto-rescue" type="checkbox" class="g-switch" />
+              <input id="chk-auto-rescue" type="checkbox" role="switch" class="g-switch" />
             </label>
           </div>
 
@@ -422,7 +449,7 @@
                     <div class="g-row-sub">登录后等待有线网卡初始化的秒数</div>
                   </div>
                   <div class="delay-inline">
-                    <input id="inp-delay" class="g-pill-input g-pill-xs num" type="number" min="0" max="120" value="5" />
+                    <input id="inp-delay" aria-label="开机启动延迟秒数" class="g-pill-input g-pill-xs num" type="number" min="0" max="120" value="5" />
                     <span>秒</span>
                   </div>
                 </div>
@@ -432,7 +459,7 @@
                     <div class="g-row-title">关闭窗口时缩进托盘</div>
                     <div class="g-row-sub">开启后点右上角 × 缩进右下角托盘继续守护；关闭则直接彻底退出</div>
                   </div>
-                  <input id="chk-min-tray" type="checkbox" class="g-switch" />
+                  <input id="chk-min-tray" type="checkbox" role="switch" class="g-switch" />
                 </label>
 
                 <div class="g-row g-row-actions">
@@ -443,6 +470,16 @@
                 </div>
               </div>
 
+              <div class="log-toolbar">
+                <div class="log-filters" role="group" aria-label="日志级别">
+                  <button class="g-outline-btn" type="button" data-log-level="" aria-pressed="true">全部</button>
+                  <button class="g-outline-btn" type="button" data-log-level="WARN" aria-pressed="false">警告</button>
+                  <button class="g-outline-btn" type="button" data-log-level="ERROR" aria-pressed="false">错误</button>
+                </div>
+                <input id="inp-log-search" class="g-pill-input" type="search" aria-label="筛选运行日志" placeholder="关键词" />
+                <button class="g-outline-btn" id="btn-copy-logs" type="button">复制日志</button>
+                <button class="g-outline-btn" id="btn-clear-log-view" type="button">清空视图</button>
+              </div>
               <div class="log-box" id="log-box"></div>
             </div>
           </details>
@@ -451,6 +488,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=1.6.2"></script>
+  <script src="app.js?v=1.7.0"></script>
 </body>
 </html>

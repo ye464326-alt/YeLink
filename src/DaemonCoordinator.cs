@@ -371,6 +371,7 @@ namespace YeLink
         {
             NetworkService.InvalidateAdapterCache();
             AutostartService.InvalidateCache();
+            ProxyRepairService.InvalidateDiagnoseCache();
         }
 
         private void WakeAutoDial()
@@ -1542,7 +1543,9 @@ namespace YeLink
 
             var ras = RasEngine.GetStatus(cfg.ConnectionName, pbkEntries);
             var chineseEntries = pbkEntries.Where(e => e.IsPppoe && e.HasNonAscii).Select(e => e.Name).ToList();
-            var proxyDiag = ProxyRepairService.Diagnose(cfg.ConnectionName, pbkEntries);
+            var proxyDiag = forceRefreshAdapters
+                ? ProxyRepairService.Diagnose(cfg.ConnectionName, pbkEntries)
+                : ProxyRepairService.DiagnoseCached(cfg.ConnectionName, 12000);
             var autoSt = AutostartService.GetStatusCached(currentExePath, forceRefreshAutostart);
             DateTime utcNow = DateTime.UtcNow;
             string quietSummary = DialSchedulePolicy.FormatSummary(cfg, utcNow.ToLocalTime());

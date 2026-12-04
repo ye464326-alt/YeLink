@@ -1295,8 +1295,9 @@ namespace YeLink
                 }
                 else
                 {
-                    AppLogger.Warn("迁移时同步写入 Windows RAS 凭据失败（错误 " + rasErr + "），已保留 DPAPI 独立凭据。");
-                    credNote = "DPAPI 独立凭据已复制到「" + cleanTarget + "」（提示：同步写入系统拨号面板凭据失败，错误码 " + rasErr + "，不影响 YeLink 自动拨号）";
+                    string detail = RasEngine.DescribeCredentialWriteError(rasErr);
+                    AppLogger.Warn("迁移时同步写入 Windows RAS 凭据失败：" + detail);
+                    credNote = "DPAPI 独立凭据已复制到「" + cleanTarget + "」（Windows 系统拨号凭据同步失败：" + detail + "）";
                 }
             }
             else
