@@ -136,7 +136,13 @@ namespace YeLink
             {
                 return TryWriteIndependentCredentials(
                     () => VerifyIndependentCredentialSlot(connectionName, pbk, overridePbkPath != null),
-                    () => RasSetEntryDialParamsW(pbk, ref p, false), out rasError);
+                    () =>
+                    {
+                        EnsurePhonebookWritableOrThrow(pbk, "同步 Windows 拨号凭据");
+                        int error = RasSetEntryDialParamsW(pbk, ref p, false);
+                        if (error == 5) throw PhonebookAccessDenied(pbk, "同步 Windows 拨号凭据");
+                        return error;
+                    }, out rasError);
             }
             finally
             {
@@ -155,12 +161,25 @@ namespace YeLink
                     return error == 0;
                 }
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                AppLogger.Warn(ex.Message);
+                error = 5;
+                return false;
+            }
             catch (Exception)
             {
                 AppLogger.Warn("验证或同步 Windows 凭据失败。");
             }
             error = 13; // The credential destination could not be safely verified.
             return false;
+        }
+
+        public static string DescribeCredentialWriteError(int error)
+        {
+            return error == 5
+                ? "电话簿不可写。请检查电话簿的只读属性及写入权限；所有用户共享电话簿（ProgramData）需要管理员权限。"
+                : "错误 " + error;
         }
 
         internal static bool VerifyIndependentCredentialSlot(string name, string path, bool singlePhonebook)
@@ -406,10 +425,23 @@ namespace YeLink
                 {
                     AppLogger.Warn("电话簿内容包含当前 ANSI 代码页（" + effectiveEnc.CodePage + "）无法表示的字符，已自动改用 UTF-8（无 BOM）无损写入：" + pbkPath);
                     effectiveEnc = new UTF8Encoding(false);
+                    content = UseUtf8EncodingHeader(content);
                 }
             }
+            else if (content != null && effectiveEnc.CodePage == 65001 && HasNonAscii(content))
+            {
+                // ASCII-only ANSI phonebooks are also valid UTF-8 and can be detected as such on read.
+                content = UseUtf8EncodingHeader(content);
+            }
 
-            FileSafe.AtomicWriteAllText(pbkPath, content, effectiveEnc);
+            try { FileSafe.AtomicWriteAllText(pbkPath, content, effectiveEnc); }
+            catch (UnauthorizedAccessException ex) { throw PhonebookAccessDenied(pbkPath, "写入电话簿", ex); }
+        }
+
+        private static string UseUtf8EncodingHeader(string content)
+        {
+            return Regex.Replace(content, @"^([ \t]*Encoding[ \t]*=[ \t]*)0([ \t]*\r?)$", "${1}1$2",
+                RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         }
 
         public static List<PhonebookEntryInfo> ParsePhonebookText(string text, string phonebookPath, bool isAllUsers)
@@ -611,6 +643,7 @@ namespace YeLink
             }
             if (inTarget && !replaced) output.Add("DialParamsUID=" + newUid);
 
+            EnsurePhonebookWritableOrThrow(pbkPath, "分配独立宽带凭据槽");
             WritePhonebookTextSafe(pbkPath, string.Join("\r\n", output), enc);
             AppLogger.Info("已为宽带「" + connectionName + "」分配独立的 DialParamsUID=" + newUid + "，解除与旧连接的凭据共用。");
             return true;
@@ -842,6 +875,30 @@ namespace YeLink
             }
         }
 
+        internal static void EnsurePhonebookWritableOrThrow(string pbkPath, string actionLabel)
+        {
+            try
+            {
+                string directory = Path.GetDirectoryName(Path.GetFullPath(pbkPath));
+                if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+                if (!IsDirectoryWritable(directory))
+                    throw new UnauthorizedAccessException();
+                if (!File.Exists(pbkPath)) return;
+                if ((File.GetAttributes(pbkPath) & FileAttributes.ReadOnly) != 0)
+                    throw new UnauthorizedAccessException();
+                using (File.Open(pbkPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+            }
+            catch (UnauthorizedAccessException ex) { throw PhonebookAccessDenied(pbkPath, actionLabel, ex); }
+        }
+
+        private static UnauthorizedAccessException PhonebookAccessDenied(string pbkPath, string actionLabel, Exception inner = null)
+        {
+            string message = actionLabel + "失败：电话簿不可写。请检查文件是否只读及当前用户的写入权限。";
+            if (string.Equals(Path.GetFullPath(pbkPath), AllUsersPhonebookPath, StringComparison.OrdinalIgnoreCase))
+                message += "所有用户共享电话簿（ProgramData）需要管理员权限，请以管理员身份运行 YeLink 后重试。";
+            return new UnauthorizedAccessException(message, inner);
+        }
+
         /// <summary>
         /// 分段合并还原电话簿：
         /// 1. 覆盖前先把当前电话簿另存为 rasphone.pbk.before-restore；
@@ -860,6 +917,7 @@ namespace YeLink
             if (bakSections.Count == 0)
                 throw new InvalidOperationException("备份电话簿内容为空或格式无效，已中止还原。");
 
+            EnsurePhonebookWritableOrThrow(targetPbkPath, "合并还原电话簿");
             Encoding dstEnc = bakEnc;
             var curSections = new List<KeyValuePair<string, List<string>>>();
             if (File.Exists(targetPbkPath))
@@ -1000,6 +1058,7 @@ namespace YeLink
             public IntPtr Handle;
             public int State;
             public int QueryError;
+            public int ConnectionError;
         }
 
         private static List<ActiveRasConn> EnumActiveConnections(out int errorCode)
@@ -1049,9 +1108,12 @@ namespace YeLink
                         int baseOff = i * recordSize;
                         IntPtr handle = Marshal.ReadIntPtr(buffer, baseOff + 4);
                         string name = Marshal.PtrToStringUni(IntPtr.Add(buffer, baseOff + entryOffset)) ?? "";
-                        int statusErr;
-                        int state = QueryHandleState(handle, out statusErr);
-                        result.Add(new ActiveRasConn { EntryName = name, Handle = handle, State = state, QueryError = statusErr });
+                        int statusErr, connErr;
+                        int state = QueryHandleState(handle, out statusErr, out connErr);
+                        result.Add(new ActiveRasConn
+                        {
+                            EntryName = name, Handle = handle, State = state, QueryError = statusErr, ConnectionError = connErr
+                        });
                     }
                     break;
                 }
@@ -1070,7 +1132,14 @@ namespace YeLink
 
         private static int QueryHandleState(IntPtr handle, out int rasError)
         {
+            int connectionError;
+            return QueryHandleState(handle, out rasError, out connectionError);
+        }
+
+        private static int QueryHandleState(IntPtr handle, out int rasError, out int connectionError)
+        {
             rasError = 0;
+            connectionError = 0;
             if (handle == IntPtr.Zero)
             {
                 rasError = 6;
@@ -1084,6 +1153,7 @@ namespace YeLink
                 rasError = RasGetConnectStatusW(handle, statusBuf);
                 if (rasError == 0)
                 {
+                    connectionError = Marshal.ReadInt32(statusBuf, 8);
                     return Marshal.ReadInt32(statusBuf, 4);
                 }
                 return -1;
@@ -1214,6 +1284,7 @@ namespace YeLink
                     QueryFailed = false,
                     QueryErrorCode = 0,
                     StateCode = other.State,
+                    ConnectionErrorCode = other.ConnectionError,
                     StateText = other.State == 8193 ? "已断开" : "拨号中(" + other.State + ")",
                     Ipv4 = "",
                     Ipv6 = "",

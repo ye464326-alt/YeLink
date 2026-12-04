@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Xml;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 namespace YeLink
 {
@@ -19,18 +21,39 @@ namespace YeLink
         public string ConflictingDialer { get; set; }
     }
 
+    public class AutoRepairResult
+    {
+        public bool RepairedAny;
+        public string Summary;
+    }
+
     public static class AutostartService
     {
         private static readonly object CacheLock = new object();
-        private static DateTime _cacheExpires = DateTime.MinValue;
+        private static DateTime _cacheExpiresUtc;
+        private static string _cachedExePath;
         private static AutostartStatus _cachedStatus;
+        private static DateTime _conflictExpiresUtc;
+        private static string _cachedConflict;
+        private static readonly Regex DialerInvocation = new Regex(
+            @"(?:^|[&|;()])\s*@?\s*(?:(?:call|start|start-process|invoke-expression)\s+(?:""""\s+)?)?" +
+            @"(?:""(?:[^""]*[/\\])?(?:rasdial|rasphone)(?:\.exe)?""|'(?:[^']*[/\\])?(?:rasdial|rasphone)(?:\.exe)?'" +
+            @"|(?:[^\s""'&|;()]*[/\\])?(?:rasdial|rasphone)(?:\.exe)?)(?=$|[\s""'&|;()])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex ShellCommand = new Regex(
+            @"^(?:""(?:[^""]*[/\\])?(?:cmd|powershell|pwsh)(?:\.exe)?""|" +
+            @"(?:[^\s""']*[/\\])?(?:cmd|powershell|pwsh)(?:\.exe)?)\s+.*?(?:/c|/k|-command|-c)(?=\s|[""'])\s*(?<command>.+)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex ScriptRun = new Regex(
+            @"\.(?:run|exec)\s*\(?\s*""(?<command>[^""]+)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         public static void InvalidateCache()
         {
             lock (CacheLock)
             {
-                _cacheExpires = DateTime.MinValue;
                 _cachedStatus = null;
+                _conflictExpiresUtc = DateTime.MinValue;
             }
         }
 
@@ -41,34 +64,30 @@ namespace YeLink
         {
             lock (CacheLock)
             {
-                if (!forceRefresh && _cachedStatus != null && DateTime.Now < _cacheExpires)
+                if (!forceRefresh && _cachedStatus != null && DateTime.UtcNow < _cacheExpiresUtc &&
+                    string.Equals(currentExePath, _cachedExePath, StringComparison.OrdinalIgnoreCase))
                 {
                     return _cachedStatus;
                 }
+
+                bool installed;
+                string detail;
+                bool pathMismatch;
+                string cmdPath;
+                Inspect(currentExePath, out installed, out detail, out pathMismatch, out cmdPath);
+                if (forceRefresh) _conflictExpiresUtc = DateTime.MinValue;
+                _cachedStatus = new AutostartStatus
+                {
+                    Installed = installed,
+                    Detail = detail,
+                    PathMismatch = pathMismatch,
+                    CommandPath = cmdPath,
+                    ConflictingDialer = DetectConflictingDialer()
+                };
+                _cachedExePath = currentExePath;
+                _cacheExpiresUtc = DateTime.UtcNow.AddSeconds(30);
+                return _cachedStatus;
             }
-
-            bool installed;
-            string detail;
-            bool pathMismatch;
-            string cmdPath;
-            Inspect(currentExePath, out installed, out detail, out pathMismatch, out cmdPath);
-            string conflict = DetectConflictingDialer();
-
-            var st = new AutostartStatus
-            {
-                Installed = installed,
-                Detail = detail,
-                PathMismatch = pathMismatch,
-                CommandPath = cmdPath,
-                ConflictingDialer = conflict
-            };
-
-            lock (CacheLock)
-            {
-                _cachedStatus = st;
-                _cacheExpires = DateTime.Now.AddSeconds(30);
-            }
-            return st;
         }
 
         public static bool IsInstalled(out string detail)
@@ -140,11 +159,194 @@ namespace YeLink
 
         public static string DetectConflictingDialer()
         {
+            lock (CacheLock)
+            {
+                if (DateTime.UtcNow >= _conflictExpiresUtc)
+                {
+                    _cachedConflict = ScanConflictingDialer();
+                    _conflictExpiresUtc = DateTime.UtcNow.AddSeconds(30);
+                }
+                return _cachedConflict ?? "";
+            }
+        }
+
+        public static bool IsConflictingDialerCommand(string name, string commandText)
+        {
+            if (IsYeLinkName(name) || string.IsNullOrWhiteSpace(commandText)) return false;
+            using (var reader = new StringReader(commandText))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    string command = line.TrimStart().TrimStart('@').TrimStart();
+                    if (command.StartsWith("#", StringComparison.Ordinal) ||
+                        command.StartsWith("::", StringComparison.Ordinal) ||
+                        command.StartsWith("'", StringComparison.Ordinal) ||
+                        command.Equals("rem", StringComparison.OrdinalIgnoreCase) ||
+                        command.StartsWith("rem ", StringComparison.OrdinalIgnoreCase) ||
+                        command.StartsWith("rem\t", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (DialerInvocation.IsMatch(command)) return true;
+                    var shell = ShellCommand.Match(command);
+                    if (shell.Success && IsShellDialerInvocation(shell.Groups["command"].Value.Trim()))
+                        return true;
+                    var script = ScriptRun.Match(command);
+                    if (script.Success && DialerInvocation.IsMatch(script.Groups["command"].Value.Trim()))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsShellDialerInvocation(string command)
+        {
+            if (DialerInvocation.IsMatch(command)) return true;
+            return command.Length > 1 && (command[0] == '"' || command[0] == '\'') &&
+                command[command.Length - 1] == command[0] &&
+                DialerInvocation.IsMatch(command.Substring(1, command.Length - 2).Trim());
+        }
+
+        private static bool IsYeLinkName(string name)
+        {
+            string normalized = (name ?? "").Trim().TrimStart('\\');
+            return normalized.Equals(AppMeta.AppName, StringComparison.OrdinalIgnoreCase) ||
+                normalized.Equals(AppMeta.TaskName, StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith(AppMeta.AppName + " ", StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith(AppMeta.AppName + ".", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ScanConflictingDialer()
+        {
             TaskDefinition definition;
             string error;
-            if (QueryTask("AutoDialer-Broadband", out definition, out error) == TaskQueryResult.Found && definition.Enabled)
+            if (QueryTask("AutoDialer-Broadband", out definition, out error) == TaskQueryResult.Found && definition.TaskEnabled)
                 return "检测到本机仍在启用旧版拨号计划任务（AutoDialer-Broadband），启用 YeLink 开机自启前建议先停掉旧任务，避免双程序同时抢拨。";
+
+            if (HasConflictingScheduledTask())
+                return "检测到已启用的拨号计划任务，可能与 YeLink 同时抢拨。";
+            if (HasConflictingStartupFile())
+                return "检测到当前用户启动文件夹中的拨号脚本或快捷方式，可能与 YeLink 同时抢拨。";
+            try
+            {
+                using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                {
+                    if (run != null && run.GetValueNames().Any(name =>
+                        IsConflictingDialerCommand(name, run.GetValue(name) as string)))
+                        return "检测到当前用户注册表启动项中的拨号命令，可能与 YeLink 同时抢拨。";
+                }
+            }
+            catch (Exception ex) { AppLogger.Warn("无法检查注册表启动项：" + ex.GetType().Name); }
             return "";
+        }
+
+        private static bool HasConflictingScheduledTask()
+        {
+            object service = null, folder = null, tasks = null;
+            try
+            {
+                folder = OpenRootTaskFolder(out service);
+                tasks = folder.GetType().InvokeMember("GetTasks", BindingFlags.InvokeMethod, null, folder, new object[] { 0 });
+                int count = (int)GetComProperty(tasks, "Count");
+                for (int i = 1; i <= count; i++)
+                {
+                    object task = null;
+                    try
+                    {
+                        task = tasks.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, tasks, new object[] { i });
+                        string name = (string)GetComProperty(task, "Name");
+                        if (IsYeLinkName(name) || !(bool)GetComProperty(task, "Enabled")) continue;
+                        if (name.Equals("AutoDialer-Broadband", StringComparison.OrdinalIgnoreCase) ||
+                            HasDialerExecAction(name, (string)GetComProperty(task, "Xml")))
+                            return true;
+                    }
+                    catch (Exception ex) { AppLogger.Warn("无法检查一项计划任务：" + ex.GetType().Name); }
+                    finally { ReleaseComObject(task); }
+                }
+            }
+            catch (Exception ex) { AppLogger.Warn("无法检查拨号计划任务：" + ex.GetType().Name); }
+            finally
+            {
+                ReleaseComObject(tasks);
+                ReleaseComObject(folder);
+                ReleaseComObject(service);
+            }
+            return false;
+        }
+
+        internal static bool HasDialerExecAction(string name, string xml)
+        {
+            XmlNamespaceManager namespaces;
+            var task = ReadTaskXml(xml, out namespaces);
+            foreach (XmlNode exec in task.SelectNodes("t:Actions/t:Exec", namespaces))
+            {
+                string command = NodeText(exec.SelectSingleNode("t:Command", namespaces));
+                string args = NodeText(exec.SelectSingleNode("t:Arguments", namespaces));
+                if (IsConflictingDialerCommand(name, QuoteExecutable(command) + " " + args)) return true;
+            }
+            return false;
+        }
+
+        private static bool HasConflictingStartupFile()
+        {
+            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (string.IsNullOrEmpty(startup)) return false;
+            try
+            {
+                foreach (string path in Directory.EnumerateFiles(startup))
+                {
+                    string name = Path.GetFileName(path);
+                    if (IsYeLinkName(name)) continue;
+                    try
+                    {
+                        var file = new FileInfo(path);
+                        if ((file.Attributes & FileAttributes.ReparsePoint) != 0 || file.Length > 65536) continue;
+                        string command = "";
+                        switch (file.Extension.ToLowerInvariant())
+                        {
+                            case ".bat":
+                            case ".cmd":
+                            case ".vbs":
+                            case ".ps1":
+                                using (var reader = new StreamReader(path, Encoding.Default, true))
+                                {
+                                    var buffer = new char[65537];
+                                    int chars = reader.ReadBlock(buffer, 0, buffer.Length);
+                                    if (chars < buffer.Length) command = new string(buffer, 0, chars);
+                                }
+                                break;
+                            case ".lnk":
+                                command = ReadShortcutCommand(path);
+                                break;
+                        }
+                        if (IsConflictingDialerCommand(name, command)) return true;
+                    }
+                    catch (Exception ex) { AppLogger.Warn("无法检查一个启动文件：" + ex.GetType().Name); }
+                }
+            }
+            catch (Exception ex) { AppLogger.Warn("无法检查启动文件夹：" + ex.GetType().Name); }
+            return false;
+        }
+
+        private static string ReadShortcutCommand(string path)
+        {
+            object shell = null, shortcut = null;
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell", true);
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+                return QuoteExecutable(GetComProperty(shortcut, "TargetPath") as string) + " " + GetComProperty(shortcut, "Arguments");
+            }
+            finally
+            {
+                ReleaseComObject(shortcut);
+                ReleaseComObject(shell);
+            }
+        }
+
+        private static string QuoteExecutable(string path)
+        {
+            return "\"" + (path ?? "").Trim('"') + "\"";
         }
 
         public static void Install(string exePath, int delaySeconds, string bootMode)
@@ -235,8 +437,25 @@ namespace YeLink
         /// </summary>
         public static bool AutoRepairStaleBindings(string currentExePath, YeLinkConfig cfg)
         {
-            bool repairedAny = false;
-            if (string.IsNullOrWhiteSpace(currentExePath) || cfg == null) return false;
+            return AutoRepairStaleBindingsDetailed(currentExePath, cfg).RepairedAny;
+        }
+
+        public static bool AutoRepairStaleBindings(YeLinkConfig cfg)
+        {
+            return AutoRepairStaleBindingsDetailed(cfg).RepairedAny;
+        }
+
+        public static AutoRepairResult AutoRepairStaleBindingsDetailed(YeLinkConfig cfg)
+        {
+            return AutoRepairStaleBindingsDetailed(System.Windows.Forms.Application.ExecutablePath, cfg);
+        }
+
+        public static AutoRepairResult AutoRepairStaleBindingsDetailed(string currentExePath, YeLinkConfig cfg)
+        {
+            var result = new AutoRepairResult { Summary = "" };
+            if (string.IsNullOrWhiteSpace(currentExePath) || cfg == null) return result;
+            bool repairedTask = false;
+            bool repairedShortcut = false;
 
             try
             {
@@ -249,7 +468,7 @@ namespace YeLink
                 {
                     Install(currentExePath, cfg.AutostartDelaySeconds, cfg.BootMode);
                     AppLogger.Info("检测到开机自启仍指向旧路径（" + cmdPath + "），已自动更新为当前程序路径。");
-                    repairedAny = true;
+                    repairedTask = true;
                 }
             }
             catch (Exception ex)
@@ -257,6 +476,7 @@ namespace YeLink
                 AppLogger.Warn("自动更新开机自启旧路径失败：" + ex.Message);
             }
 
+            object shell = null, shortcut = null;
             try
             {
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -264,8 +484,8 @@ namespace YeLink
                 if (File.Exists(lnkPath))
                 {
                     Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                    object shell = Activator.CreateInstance(shellType);
-                    object shortcut = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                    shell = Activator.CreateInstance(shellType);
+                    shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
                     Type scType = shortcut.GetType();
                     string oldTarget = scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, shortcut, null) as string;
                     string curFull = Path.GetFullPath(currentExePath);
@@ -289,7 +509,7 @@ namespace YeLink
                         scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(currentExePath) });
                         scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
                         AppLogger.Info("检测到桌面快捷方式「YeLink 同步代理」指向旧路径（" + oldTarget + "），已备份旧目标并更新为当前版本。");
-                        repairedAny = true;
+                        repairedShortcut = true;
                     }
                 }
             }
@@ -297,8 +517,17 @@ namespace YeLink
             {
                 AppLogger.Warn("检查或更新桌面快捷方式失败：" + ex.Message);
             }
+            finally
+            {
+                ReleaseComObject(shortcut);
+                ReleaseComObject(shell);
+            }
 
-            return repairedAny;
+            result.RepairedAny = repairedTask || repairedShortcut;
+            if (result.RepairedAny)
+                result.Summary = "已将" + (repairedTask && repairedShortcut ? "开机自启任务和桌面快捷方式" :
+                    repairedTask ? "开机自启任务" : "桌面快捷方式") + "更新至当前 YeLink 程序路径。";
+            return result;
         }
 
         private static int RunSchtasksFull(string args, out string err)
@@ -346,6 +575,7 @@ namespace YeLink
         internal sealed class TaskDefinition
         {
             public bool Enabled;
+            public bool TaskEnabled;
             public string Delay;
             public string Arguments;
             public string Command;
@@ -361,15 +591,11 @@ namespace YeLink
             bool lookingUpTask = false;
             try
             {
-                var schedulerType = Type.GetTypeFromProgID("Schedule.Service", true);
-                service = Activator.CreateInstance(schedulerType);
-                schedulerType.InvokeMember("Connect", BindingFlags.InvokeMethod | BindingFlags.OptionalParamBinding, null, service,
-                    new object[] { Type.Missing, Type.Missing, Type.Missing, Type.Missing });
-                folder = schedulerType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { @"\" });
+                folder = OpenRootTaskFolder(out service);
                 lookingUpTask = true;
                 task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { name });
                 lookingUpTask = false;
-                string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
+                string xml = (string)GetComProperty(task, "Xml");
                 definition = ParseTaskDefinition(xml);
                 return TaskQueryResult.Found;
             }
@@ -382,26 +608,55 @@ namespace YeLink
             }
             finally
             {
-                foreach (object item in new[] { task, folder, service })
-                    if (item != null && Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+                ReleaseComObject(task);
+                ReleaseComObject(folder);
+                ReleaseComObject(service);
             }
         }
 
-        internal static TaskDefinition ParseTaskDefinition(string xml)
+        private static object OpenRootTaskFolder(out object service)
+        {
+            var schedulerType = Type.GetTypeFromProgID("Schedule.Service", true);
+            service = Activator.CreateInstance(schedulerType);
+            schedulerType.InvokeMember("Connect", BindingFlags.InvokeMethod | BindingFlags.OptionalParamBinding, null, service,
+                new object[] { Type.Missing, Type.Missing, Type.Missing, Type.Missing });
+            return schedulerType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { @"\" });
+        }
+
+        private static object GetComProperty(object item, string name)
+        {
+            return item.GetType().InvokeMember(name, BindingFlags.GetProperty, null, item, null);
+        }
+
+        private static void ReleaseComObject(object item)
+        {
+            if (item != null && Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+        }
+
+        private static XmlNode ReadTaskXml(string xml, out XmlNamespaceManager namespaces)
         {
             var document = new XmlDocument { XmlResolver = null };
             using (var reader = XmlReader.Create(new StringReader(xml),
                 new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
                 document.Load(reader);
-            var namespaces = new XmlNamespaceManager(document.NameTable);
+            namespaces = new XmlNamespaceManager(document.NameTable);
             namespaces.AddNamespace("t", "http://schemas.microsoft.com/windows/2004/02/mit/task");
             var task = document.SelectSingleNode("/t:Task", namespaces);
             if (task == null) throw new InvalidDataException("计划任务 XML 格式无效。");
+            return task;
+        }
+
+        internal static TaskDefinition ParseTaskDefinition(string xml)
+        {
+            XmlNamespaceManager namespaces;
+            var task = ReadTaskXml(xml, out namespaces);
             var triggers = task.SelectNodes("t:Triggers/t:LogonTrigger", namespaces).Cast<XmlNode>();
             var trigger = triggers.FirstOrDefault(n => IsEnabled(n.SelectSingleNode("t:Enabled", namespaces)));
+            bool taskEnabled = IsEnabled(task.SelectSingleNode("t:Settings/t:Enabled", namespaces));
             return new TaskDefinition
             {
-                Enabled = IsEnabled(task.SelectSingleNode("t:Settings/t:Enabled", namespaces)) && trigger != null,
+                Enabled = taskEnabled && trigger != null,
+                TaskEnabled = taskEnabled,
                 Delay = trigger == null ? "" : NodeText(trigger.SelectSingleNode("t:Delay", namespaces)),
                 Arguments = NodeText(task.SelectSingleNode("t:Actions/t:Exec/t:Arguments", namespaces)),
                 Command = NodeText(task.SelectSingleNode("t:Actions/t:Exec/t:Command", namespaces)).Trim('"')

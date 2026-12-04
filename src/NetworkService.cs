@@ -7,8 +7,22 @@ using System.Net.Sockets;
 
 namespace YeLink
 {
+    public enum AdapterReadinessState { Ready, Unplugged, BoundMissing }
+
+    public sealed class AdapterReadinessResult
+    {
+        public AdapterReadinessState State { get; set; }
+        public string MatchedAdapterName { get; set; }
+        public string BoundName { get; set; }
+        public string Detail { get; set; }
+    }
+
     public static class NetworkService
     {
+        private static readonly object AdapterCacheLock = new object();
+        private static DateTime _hardwareCacheExpiresUtc;
+        private static Dictionary<string, AdapterInfo> _hardwareAdapters;
+
         private static readonly string[] VirtualKeywords = new[]
         {
             "wintun", "vgate", "mihomo", "clash", "meta tunnel", "tap-windows",
@@ -16,10 +30,17 @@ namespace YeLink
             "wireguard", "zerotier", "nordlynx", "openvpn", "loopback", "teredo", "isatap"
         };
 
-        public static List<AdapterInfo> GetAdapters()
+        public static void InvalidateAdapterCache()
+        {
+            lock (AdapterCacheLock)
+                _hardwareAdapters = null;
+        }
+
+        public static List<AdapterInfo> GetAdapters(bool forceFresh = false)
         {
             var result = new List<AdapterInfo>();
-            var hardwareMap = LoadHardwareAdapterNames();
+            var hardwareMap = GetHardwareAdapters(forceFresh);
+            var detectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
             {
@@ -29,10 +50,9 @@ namespace YeLink
                     continue;
                 }
 
-                string descLower = (nic.Description ?? "").ToLowerInvariant();
-                string nameLower = (nic.Name ?? "").ToLowerInvariant();
-                bool isVirtual = VirtualKeywords.Any(k => descLower.Contains(k) || nameLower.Contains(k));
-                bool isPhysical = !isVirtual && (hardwareMap.Count == 0 || hardwareMap.Contains(nic.Name));
+                detectedNames.Add(nic.Name);
+                bool isVirtual = HasVirtualKeyword(nic.Name, nic.Description);
+                bool isPhysical = !isVirtual && (hardwareMap.Count == 0 || hardwareMap.ContainsKey(nic.Name));
                 bool isWifi = nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
 
                 result.Add(new AdapterInfo
@@ -46,6 +66,21 @@ namespace YeLink
                 });
             }
 
+            // Disabled hardware can disappear from NetworkInterface while WMI still knows its binding name.
+            foreach (AdapterInfo hardware in hardwareMap.Values)
+            {
+                if (detectedNames.Contains(hardware.Name)) continue;
+                result.Add(new AdapterInfo
+                {
+                    Name = hardware.Name,
+                    Description = hardware.Description,
+                    Status = "Down",
+                    IsPhysical = hardware.IsPhysical,
+                    IsVirtual = hardware.IsVirtual,
+                    IsWifi = hardware.IsWifi
+                });
+            }
+
             return result
                 .OrderByDescending(a => a.IsPhysical)
                 .ThenBy(a => a.IsWifi)
@@ -54,17 +89,54 @@ namespace YeLink
                 .ToList();
         }
 
-        private static HashSet<string> LoadHardwareAdapterNames()
+        private static bool HasVirtualKeyword(string name, string description)
         {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string descLower = (description ?? "").ToLowerInvariant();
+            string nameLower = (name ?? "").ToLowerInvariant();
+            return VirtualKeywords.Any(k => descLower.Contains(k) || nameLower.Contains(k));
+        }
+
+        private static Dictionary<string, AdapterInfo> GetHardwareAdapters(bool forceFresh)
+        {
+            lock (AdapterCacheLock)
+            {
+                if (forceFresh || _hardwareAdapters == null || DateTime.UtcNow >= _hardwareCacheExpiresUtc)
+                {
+                    _hardwareAdapters = LoadHardwareAdapters();
+                    _hardwareCacheExpiresUtc = DateTime.UtcNow.AddSeconds(15);
+                }
+                return _hardwareAdapters;
+            }
+        }
+
+        private static Dictionary<string, AdapterInfo> LoadHardwareAdapters()
+        {
+            var adapters = new Dictionary<string, AdapterInfo>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                using (var searcher = new ManagementObjectSearcher("root\\StandardCimv2", "SELECT Name, HardwareInterface FROM MSFT_NetAdapter WHERE HardwareInterface = true"))
+                using (var searcher = new ManagementObjectSearcher("root\\StandardCimv2",
+                    "SELECT Name, InterfaceDescription, InterfaceType, InterfaceOperationalStatus FROM MSFT_NetAdapter WHERE HardwareInterface = true"))
+                using (var results = searcher.Get())
                 {
-                    foreach (ManagementObject obj in searcher.Get())
+                    foreach (ManagementObject obj in results)
                     {
-                        string name = obj["Name"] as string;
-                        if (!string.IsNullOrWhiteSpace(name)) set.Add(name);
+                        using (obj)
+                        {
+                            string name = obj["Name"] as string;
+                            if (string.IsNullOrWhiteSpace(name) ||
+                                Convert.ToInt32(obj["InterfaceOperationalStatus"]) == (int)OperationalStatus.NotPresent)
+                                continue;
+                            string description = obj["InterfaceDescription"] as string;
+                            bool isVirtual = HasVirtualKeyword(name, description);
+                            adapters[name] = new AdapterInfo
+                            {
+                                Name = name,
+                                Description = description ?? "",
+                                IsPhysical = !isVirtual,
+                                IsVirtual = isVirtual,
+                                IsWifi = Convert.ToInt32(obj["InterfaceType"]) == (int)NetworkInterfaceType.Wireless80211
+                            };
+                        }
                     }
                 }
             }
@@ -72,35 +144,56 @@ namespace YeLink
             {
                 AppLogger.Warn("通过 WMI 查询物理硬件网卡列表失败，将回退到关键词识别：" + ex.Message);
             }
-            return set;
+            return adapters;
         }
 
         /// <summary>
         /// 判定物理有线网卡是否就绪。未手动绑定网卡时，仅匹配在线的物理有线网卡（绝不把 Wi-Fi 当作网线就绪）。
         /// </summary>
-        public static bool IsPhysicalAdapterReady(YeLinkConfig config, out string activeName, List<AdapterInfo> preloaded = null)
+        public static AdapterReadinessResult CheckPhysicalAdapterReadiness(YeLinkConfig config, List<AdapterInfo> cachedAdapters = null)
         {
-            activeName = "";
-            var adapters = (preloaded ?? GetAdapters()).Where(a => a.IsPhysical && a.Status == "Up").ToList();
-            if (config != null && !string.IsNullOrWhiteSpace(config.PhysicalAdapterName))
+            var adapters = cachedAdapters ?? GetAdapters();
+            string boundName = config == null ? "" : (config.PhysicalAdapterName ?? "").Trim();
+            var result = new AdapterReadinessResult { BoundName = boundName, MatchedAdapterName = "", Detail = "" };
+            if (boundName.Length > 0)
             {
-                var matched = adapters.FirstOrDefault(a => string.Equals(a.Name, config.PhysicalAdapterName, StringComparison.OrdinalIgnoreCase));
-                if (matched != null)
+                var matched = adapters.FirstOrDefault(a => string.Equals(a.Name, boundName, StringComparison.OrdinalIgnoreCase));
+                if (matched == null)
                 {
-                    activeName = matched.Name;
-                    return true;
+                    result.State = AdapterReadinessState.BoundMissing;
+                    result.Detail = "已绑定网卡已改名或不存在";
                 }
-                return false;
+                else
+                {
+                    result.MatchedAdapterName = matched.Name;
+                    result.State = matched.Status == "Up" ? AdapterReadinessState.Ready : AdapterReadinessState.Unplugged;
+                    if (result.State == AdapterReadinessState.Unplugged)
+                        result.Detail = "已绑定网卡未插线或已禁用";
+                }
+                return result;
             }
 
             // 自动模式只认物理有线网卡（避免未插网线连认证 Wi-Fi 时反复强拨 PPPoE）
-            var wired = adapters.FirstOrDefault(a => !a.IsWifi);
+            var wired = adapters.FirstOrDefault(a => a.IsPhysical && !a.IsWifi && a.Status == "Up");
             if (wired != null)
             {
-                activeName = wired.Name;
-                return true;
+                result.State = AdapterReadinessState.Ready;
+                result.MatchedAdapterName = wired.Name;
             }
-            return false;
+            else
+            {
+                result.State = AdapterReadinessState.Unplugged;
+                result.Detail = "等待有线网卡就绪";
+            }
+            return result;
+        }
+
+        public static bool IsPhysicalAdapterReady(YeLinkConfig config, out string activeName, List<AdapterInfo> preloaded = null)
+        {
+            var readiness = CheckPhysicalAdapterReadiness(config, preloaded);
+            bool ready = readiness.State == AdapterReadinessState.Ready;
+            activeName = ready ? readiness.MatchedAdapterName : "";
+            return ready;
         }
 
         public static bool HasOtherPhysicalInternet(string excludePppoeName, out string otherInterface, List<AdapterInfo> preloaded = null)

@@ -14,6 +14,24 @@ namespace YeLink
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        private static void InitializeDpiAwareness()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch (EntryPointNotFoundException) { }
+            catch (DllNotFoundException) { }
+
+            try { SetProcessDPIAware(); }
+            catch (EntryPointNotFoundException) { }
+            catch (DllNotFoundException) { }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -57,7 +75,7 @@ namespace YeLink
                 return DaemonCoordinator.RunSyncOnceSilent();
             }
 
-            try { SetProcessDPIAware(); } catch { }
+            InitializeDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -329,6 +347,7 @@ namespace YeLink
             try
             {
                 if (!QualityRegression.Run(tmp)) return 1;
+                if (!CoreV17Regression.Run(tmp)) return 1;
 
                 // 2. Mojibake detection regression test (F-07: empty set MUST return false; orphan Chinese separated from confirmed mojibake)
                 var valid = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Broadband" };
@@ -588,7 +607,7 @@ namespace YeLink
                     return 51;
                 }
 
-                Console.WriteLine("SELFTEST PASS (v" + AppMeta.Version + "): QualityRegression + MojibakeEmptyGuard + CloneUIDReset + UTF8NoBomPbk + LegacyGbkPbk + UfffdWriteGuard + MergeRestoreByteCopy + SafeMigration + LogIsolation + BackupRetention + WiredOnlyGuard + Snapshot + UIAssets");
+                Console.WriteLine("SELFTEST PASS (v" + AppMeta.Version + "): QualityRegression + CoreV17Regression + MojibakeEmptyGuard + CloneUIDReset + UTF8NoBomPbk + LegacyGbkPbk + UfffdWriteGuard + MergeRestoreByteCopy + SafeMigration + LogIsolation + BackupRetention + WiredOnlyGuard + Snapshot + UIAssets");
                 return 0;
             }
             catch (Exception ex)

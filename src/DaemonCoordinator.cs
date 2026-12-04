@@ -11,20 +11,40 @@ namespace YeLink
     public class DaemonCoordinator : IDisposable
     {
         private readonly object _dialLock = new object();
+        private readonly object _wakeLock = new object();
+        private readonly SessionStatsTracker _sessionStats = new SessionStatsTracker();
         private static long _snapshotSeq;
         private Thread _worker;
         private FileSystemWatcher _pbkWatcher;
         private DateTime _lastPbkEvent = DateTime.MinValue;
         private volatile bool _running;
-        private volatile bool _forceCheckNow;
+        private bool _forceCheckNow;
+        private bool _resumePending;
+        private bool _networkRecoveryPending;
+        private int _manualDisconnectRequests;
         private volatile bool _manualDisconnectPause;
+        private volatile bool _manualAutoDialPause;
         private volatile bool _isDialing;
-        private DateTime _nextDialAllowed = DateTime.MinValue;
-        private int _authFailures;
+        private long _nextDialAllowedUtcTicks;
+        private DateTime _nextAutoDialCheckUtc;
+        private bool _wasInQuietHours;
+        private DateTime? _lastAuthFailureUtc;
+        private volatile int _authFailures;
         private int _transientFailures;
         private int _deadProxyStrikes;
         private ProxyRepairService.ProxyOptions _observedDeadProxy;
-        private string _daemonState = "待机中";
+        private volatile string _daemonState = "待机中";
+        private volatile string _autoRepairedNotice = "";
+        private string _observedConnection;
+        private bool? _observedConnected;
+
+        private DateTime NextDialAllowedUtc
+        {
+            get { return new DateTime(Interlocked.Read(ref _nextDialAllowedUtcTicks), DateTimeKind.Utc); }
+            set { Interlocked.Exchange(ref _nextDialAllowedUtcTicks, value.Ticks); }
+        }
+
+        public bool IsManualPaused { get { return _manualAutoDialPause || _manualDisconnectPause; } }
 
         public event Action StateChanged;
         public event Action<string, string, bool> NotifyBalloon;
@@ -69,6 +89,7 @@ namespace YeLink
                 return 0;
             }
 
+            var stats = new SessionStatsTracker();
             int exitCode = 0;
             bool entered = FileSafe.TryRunWithNamedMutex(AppMeta.DialMutex, 0, delegate
             {
@@ -81,6 +102,7 @@ namespace YeLink
                 }
                 if (status.Connected)
                 {
+                    stats.RecordConnected(false, DateTime.UtcNow);
                     string policyMsg;
                     policyMsg = ApplyCurrentDialPolicy(cfg.ConnectionName);
                     AppLogger.Info("宽带「" + cfg.ConnectionName + "」已在线（" + policyMsg + "），单次模式退出。");
@@ -88,6 +110,13 @@ namespace YeLink
                     return;
                 }
 
+                stats.RecordDisconnected(SessionStatsTracker.LineDrop, DateTime.UtcNow);
+                string quietSummary = DialSchedulePolicy.FormatSummary(cfg, DateTime.Now);
+                if (quietSummary.Length > 0)
+                {
+                    AppLogger.Info(quietSummary + "，已跳过本次开机拨号。");
+                    return;
+                }
                 if (!string.IsNullOrEmpty(status.ActiveOtherPppoe))
                 {
                     AppLogger.Warn("检测到旧宽带「" + status.ActiveOtherPppoe + "」已在线，为避免冲突已跳过开机强拨。");
@@ -145,6 +174,11 @@ namespace YeLink
                 for (int attempt = 1; attempt <= 3; attempt++)
                 {
                     var latest = ConfigStore.Load();
+                    if (DialSchedulePolicy.IsInQuietHours(latest, DateTime.Now))
+                    {
+                        AppLogger.Info(DialSchedulePolicy.FormatSummary(latest, DateTime.Now));
+                        return;
+                    }
                     if (!string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
                     {
                         AppLogger.Warn("开机拨号期间已更换目标，停止本轮拨号。");
@@ -159,6 +193,7 @@ namespace YeLink
                         : RasEngine.DialWithWindowsSavedCredential(cfg.ConnectionName);
                     if (outcome.ErrorCode == 0)
                     {
+                        stats.RecordConnected(latest.HasEverConnected, DateTime.UtcNow);
                         RecordConnected(cfg.ConnectionName);
                         string policyMsg;
                         policyMsg = ApplyCurrentDialPolicy(cfg.ConnectionName);
@@ -213,7 +248,7 @@ namespace YeLink
 
         public string BuildMaskedDiagnosticReport(string currentExePath = null)
         {
-            return FormatDiagnosticReport(BuildSnapshot(currentExePath, true));
+            return FormatDiagnosticReport(BuildSnapshot(currentExePath, true, true));
         }
 
         internal static string FormatDiagnosticReport(AppSnapshot snap)
@@ -226,6 +261,9 @@ namespace YeLink
             sb.AppendLine("开机直连：" + (snap.AutostartInstalled ? "已开" : "未开"));
             sb.AppendLine("出口模式：" + (snap.Config.ProxySyncEnabled ? "跟随系统代理" : "本地宽带直连"));
             sb.AppendLine("代理同步：" + (snap.ProxyDiag.IsSynced ? "一致" : "待核对"));
+            if (snap.SessionStats != null)
+                sb.AppendLine("本次连接时长：" + snap.SessionStats.CurrentSessionSeconds + " 秒，今日重连：" +
+                    snap.SessionStats.TodayReconnects + " 次");
             sb.AppendLine("状态摘要：" + (snap.RasStatus.QueryFailed ? "系统拨号状态查询失败" :
                 snap.CredentialVaultCorrupted ? "加密凭据读取失败" :
                 !snap.CurrentConnectionExists ? "目标宽带条目缺失" :
@@ -247,7 +285,8 @@ namespace YeLink
 
         public void ReloadConfigFromDisk()
         {
-            ResetDialBackoff();
+            lock (_dialLock) ResetDialBackoff();
+            WakeAutoDial();
             NotifyChanged();
         }
 
@@ -264,8 +303,12 @@ namespace YeLink
                 if (!string.Equals(previousConnection, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
                     cfg.HasEverConnected = false;
             });
-            if (resetManualPause) _manualDisconnectPause = false;
-            ResetDialBackoff();
+            lock (_dialLock)
+            {
+                if (resetManualPause) _manualDisconnectPause = false;
+                ResetDialBackoff();
+            }
+            WakeAutoDial();
             NotifyChanged();
             return next;
         }
@@ -274,19 +317,75 @@ namespace YeLink
         {
             ConfigStore.Replace(fresh);
             _manualDisconnectPause = false;
+            _manualAutoDialPause = false;
             ReloadConfigFromDisk();
         }
 
         private void ResetDialBackoff()
         {
             _authFailures = 0;
+            _lastAuthFailureUtc = null;
             _transientFailures = 0;
-            _nextDialAllowed = DateTime.MinValue;
+            NextDialAllowedUtc = DateTime.MinValue;
+        }
+
+        public void ResetAuthLockoutAndWake()
+        {
+            lock (_dialLock)
+            {
+                ResetDialBackoff();
+                _manualDisconnectPause = false;
+                _manualAutoDialPause = false;
+            }
+            AppLogger.Info("已手动重置宽带认证锁定和重拨等待。");
+            WakeAutoDial();
+            NotifyChanged();
+        }
+
+        public bool SetManualPause(bool paused)
+        {
+            _manualAutoDialPause = paused;
+            if (paused)
+                _daemonState = "已暂停自动重连";
+            else
+            {
+                _manualDisconnectPause = false;
+                NextDialAllowedUtc = DateTime.MinValue;
+            }
+            WakeAutoDial();
+            NotifyChanged();
+            return IsManualPaused;
+        }
+
+        public void SetAutoRepairedNotice(string notice)
+        {
+            _autoRepairedNotice = notice ?? "";
+        }
+
+        public void ClearAutoRepairedNotice()
+        {
+            SetAutoRepairedNotice("");
+        }
+
+        public void InvalidateSnapshotCaches()
+        {
+            NetworkService.InvalidateAdapterCache();
+            AutostartService.InvalidateCache();
+        }
+
+        private void WakeAutoDial()
+        {
+            lock (_wakeLock)
+            {
+                _forceCheckNow = true;
+                Monitor.Pulse(_wakeLock);
+            }
         }
 
         public void Start()
         {
             if (_running) return;
+            _nextAutoDialCheckUtc = DateTime.MinValue;
             _running = true;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
@@ -299,6 +398,7 @@ namespace YeLink
         public void Stop()
         {
             _running = false;
+            lock (_wakeLock) Monitor.Pulse(_wakeLock);
             try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
             try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged; } catch { }
             try
@@ -380,27 +480,24 @@ namespace YeLink
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume)
+            if (e.Mode != PowerModes.Resume) return;
+            NetworkService.InvalidateAdapterCache();
+            lock (_wakeLock)
             {
-                // 第一性原理：尊重用户主动「断开宽带」的意图，休眠唤醒不再悄悄推翻手动断开
-                if (_manualDisconnectPause)
-                {
-                    AppLogger.Info("系统已从休眠唤醒，因当前处于用户手动断开状态，保持断开不自动重拨。");
-                    return;
-                }
-                _nextDialAllowed = DateTime.MinValue;
-                _transientFailures = 0;
+                _resumePending = true;
                 _forceCheckNow = true;
-                AppLogger.Info("检测到系统从睡眠/休眠唤醒，已立即触发重连检测。");
+                Monitor.Pulse(_wakeLock);
             }
         }
 
         private void OnNetworkChanged(object sender, NetworkAvailabilityEventArgs e)
         {
-            if (e.IsAvailable && !_manualDisconnectPause)
+            NetworkService.InvalidateAdapterCache();
+            lock (_wakeLock)
             {
-                _nextDialAllowed = DateTime.MinValue;
+                _networkRecoveryPending |= e.IsAvailable;
                 _forceCheckNow = true;
+                Monitor.Pulse(_wakeLock);
             }
         }
 
@@ -411,86 +508,198 @@ namespace YeLink
 
         private void WorkerLoop()
         {
-            int tick = 0;
+            DateTime nextWatchdogUtc = DateTime.MinValue;
             while (_running)
             {
+                bool wakeNow, resumed, networkRecovered;
+                lock (_wakeLock)
+                {
+                    DateTime due = nextWatchdogUtc < _nextAutoDialCheckUtc ? nextWatchdogUtc : _nextAutoDialCheckUtc;
+                    while (_running && !_forceCheckNow && DateTime.UtcNow < due)
+                    {
+                        int wait = (int)Math.Min(3000, Math.Ceiling((due - DateTime.UtcNow).TotalMilliseconds));
+                        if (wait > 0) Monitor.Wait(_wakeLock, wait);
+                    }
+                    if (!_running) return;
+                    wakeNow = _forceCheckNow;
+                    resumed = _resumePending;
+                    networkRecovered = _networkRecoveryPending;
+                    _forceCheckNow = _resumePending = _networkRecoveryPending = false;
+                }
+
                 try
                 {
                     YeLinkConfig cfg = GetConfig();
-
-                    // 1. Direct-First Protection & Optional Proxy Sync Watchdog (runs every ~3 seconds)
-                    if (!string.IsNullOrWhiteSpace(cfg.ConnectionName))
+                    DateTime utcNow = DateTime.UtcNow;
+                    if (_nextAutoDialCheckUtc == DateTime.MinValue)
+                        _nextAutoDialCheckUtc = utcNow.AddSeconds(cfg.CheckIntervalSeconds);
+                    DateTime localNow = utcNow.ToLocalTime();
+                    bool quiet = DialSchedulePolicy.IsInQuietHours(cfg, localNow);
+                    bool quietChanged = quiet != _wasInQuietHours;
+                    if (quietChanged || resumed || networkRecovered)
                     {
-                        var entries = RasEngine.ListPhonebookEntries();
-                        bool exists = entries.Any(e => string.Equals(e.Name, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase));
-                        var diag = ProxyRepairService.Diagnose(cfg.ConnectionName, entries);
-
-                        if (diag.ProxyAllRoutesFailed && cfg.AutoRescueDeadProxy && exists)
+                        lock (_dialLock)
                         {
-                            if (_observedDeadProxy == null || !_observedDeadProxy.SameAs(diag.SystemOptions))
+                            if (_authFailures > 0 && DialSchedulePolicy.ShouldAutoResetAuthLockout(cfg,
+                                _wasInQuietHours, quiet, _lastAuthFailureUtc, utcNow, resumed))
                             {
-                                _observedDeadProxy = diag.SystemOptions;
-                                _deadProxyStrikes = 0;
+                                ResetDialBackoff();
+                                AppLogger.Info(!quiet && _wasInQuietHours ? "静默时段已结束，已重置 691 认证失败计数并恢复重拨检测。"
+                                    : "系统唤醒，距上次 691 认证失败已满 15 分钟，已重置认证失败计数。");
                             }
-                            if (++_deadProxyStrikes >= 5)
+                            // A network event must not bypass the current 691 retry delay.
+                            if (!IsManualPaused && _authFailures == 0 && (resumed || networkRecovered))
                             {
-                                _deadProxyStrikes = 0;
-                                var latest = GetConfig();
-                                string detail;
-                                if (latest.AutoRescueDeadProxy &&
-                                    string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase) &&
-                                    ProxyRepairService.TryRepairAffectedConnection(cfg.ConnectionName, _observedDeadProxy, out detail))
-                                {
-                                    RaiseBalloon("YeLink 已恢复宽带直连", "已确认当前宽带使用的代理全部失效，仅调整了该宽带。", false);
-                                    NotifyChanged();
-                                }
-                            }
-                        }
-                        else
-                        {
-                            _deadProxyStrikes = 0;
-                            _observedDeadProxy = null;
-                            if (exists && !cfg.ProxySyncEnabled && diag.PppoeProxyEnabled)
-                            {
-                                string detail;
-                                if (ProxyRepairService.EnsureDirectForConnection(cfg.ConnectionName, out detail))
-                                    NotifyChanged();
-                            }
-                            else if (exists && cfg.ProxySyncEnabled && !diag.ProxySomeRoutesFailed && !diag.IsSynced)
-                            {
-                                string detail;
-                                if (ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out detail))
-                                    NotifyChanged();
+                                NextDialAllowedUtc = DateTime.MinValue;
+                                if (resumed) _transientFailures = 0;
                             }
                         }
                     }
+                    _wasInQuietHours = quiet;
 
-                    // 2. Auto-Dial Loop
-                    bool wakeNow = _forceCheckNow;
-                    if (wakeNow) _forceCheckNow = false;
-                    if (cfg.AutoDialEnabled && (wakeNow || (tick > 0 && (tick % Math.Max(1, cfg.CheckIntervalSeconds / 3) == 0))))
+                    if (utcNow >= nextWatchdogUtc)
                     {
-                        RunAutoDialTick(cfg);
+                        nextWatchdogUtc = utcNow.AddSeconds(3);
+                        try { RunProxyWatchdog(cfg); }
+                        catch (Exception ex) { AppLogger.Warn("后台代理与线路状态检查异常：" + ex.Message); }
+                    }
+
+                    if (wakeNow || quietChanged || DateTime.UtcNow >= _nextAutoDialCheckUtc)
+                    {
+                        _nextAutoDialCheckUtc = DateTime.UtcNow.AddSeconds(cfg.CheckIntervalSeconds);
+                        if (quiet)
+                        {
+                            _daemonState = DialSchedulePolicy.FormatSummary(cfg, localNow);
+                        }
+                        else if (cfg.AutoDialEnabled)
+                            RunAutoDialTick(cfg);
+                        else
+                        {
+                            _daemonState = IsManualPaused ? ManualPauseState() : "自动重拨已关闭";
+                        }
+                        if (quietChanged || resumed) NotifyChanged();
                     }
                 }
                 catch (Exception ex)
                 {
                     AppLogger.Error("后台守护循环异常：" + ex.Message);
-                }
-
-                tick++;
-                for (int i = 0; i < 30 && _running; i++)
-                {
-                    Thread.Sleep(100);
+                    lock (_wakeLock)
+                    {
+                        if (_running && !_forceCheckNow) Monitor.Wait(_wakeLock, 1000);
+                    }
                 }
             }
         }
 
+        private void RunProxyWatchdog(YeLinkConfig cfg)
+        {
+            var entries = RasEngine.ListPhonebookEntries();
+            if (Monitor.TryEnter(_dialLock))
+            {
+                try
+                {
+                    var latest = GetConfig();
+                    if (string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var status = string.IsNullOrWhiteSpace(latest.ConnectionName)
+                            ? new RasStatusInfo { StateCode = 8193 }
+                            : RasEngine.GetStatus(latest.ConnectionName, entries);
+                        ObserveSession(latest, status);
+                    }
+                }
+                finally { Monitor.Exit(_dialLock); }
+            }
+            if (string.IsNullOrWhiteSpace(cfg.ConnectionName)) return;
+
+            bool exists = entries.Any(e => string.Equals(e.Name, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase));
+            var diag = ProxyRepairService.Diagnose(cfg.ConnectionName, entries);
+            if (diag.ProxyAllRoutesFailed && cfg.AutoRescueDeadProxy && exists)
+            {
+                if (_observedDeadProxy == null || !_observedDeadProxy.SameAs(diag.SystemOptions))
+                {
+                    _observedDeadProxy = diag.SystemOptions;
+                    _deadProxyStrikes = 0;
+                }
+                if (++_deadProxyStrikes >= 5)
+                {
+                    _deadProxyStrikes = 0;
+                    var latest = GetConfig();
+                    string detail;
+                    if (latest.AutoRescueDeadProxy &&
+                        string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase) &&
+                        ProxyRepairService.TryRepairAffectedConnection(cfg.ConnectionName, _observedDeadProxy, out detail))
+                    {
+                        RaiseBalloon("YeLink 已恢复宽带直连", "已确认当前宽带使用的代理全部失效，仅调整了该宽带。", false);
+                        NotifyChanged();
+                    }
+                }
+                return;
+            }
+
+            _deadProxyStrikes = 0;
+            _observedDeadProxy = null;
+            string policyDetail;
+            if (exists && !cfg.ProxySyncEnabled && diag.PppoeProxyEnabled &&
+                ProxyRepairService.EnsureDirectForConnection(cfg.ConnectionName, out policyDetail))
+                NotifyChanged();
+            else if (exists && cfg.ProxySyncEnabled && !diag.ProxySomeRoutesFailed && !diag.IsSynced &&
+                ProxyRepairService.SyncSystemProxyToPppoe(cfg.ConnectionName, out policyDetail))
+                NotifyChanged();
+        }
+
+        private string ManualPauseState()
+        {
+            return _manualDisconnectPause ? "已手动断开（点立即拨号恢复）" : "已暂停自动重连";
+        }
+
+        private static int AuthFailureLimit(YeLinkConfig cfg)
+        {
+            return cfg.HasEverConnected ? Math.Max(cfg.MaxAuthFailures, 5) : cfg.MaxAuthFailures;
+        }
+
+        // Called while holding _dialLock so an older poll cannot overwrite a dial or hangup result.
+        private void ObserveSession(YeLinkConfig cfg, RasStatusInfo status)
+        {
+            if (status.QueryFailed || (!status.Connected && status.StateCode != 8193)) return;
+            DateTime utcNow = DateTime.UtcNow;
+            if (!string.Equals(_observedConnection, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_observedConnection != null)
+                    _sessionStats.RecordDisconnected(SessionStatsTracker.ConnectionSwitch, utcNow);
+                _observedConnection = cfg.ConnectionName;
+                _observedConnected = null;
+            }
+            if (_observedConnected == status.Connected) return;
+            if (status.Connected)
+            {
+                _sessionStats.RecordConnected(_observedConnected.HasValue && cfg.HasEverConnected, utcNow);
+                ResetDialBackoff();
+            }
+            else
+            {
+                string reason = _manualDisconnectPause ? SessionStatsTracker.ManualDisconnect :
+                    status.ConnectionErrorCode != 0 ? SessionStatsTracker.RasError : SessionStatsTracker.LineDrop;
+                _sessionStats.RecordDisconnected(reason, utcNow);
+            }
+            _observedConnected = status.Connected;
+        }
+
+        private void ConfirmDialSuccess(YeLinkConfig cfg)
+        {
+            DateTime utcNow = DateTime.UtcNow;
+            bool reconnect = cfg.HasEverConnected ||
+                !string.IsNullOrEmpty(_sessionStats.GetSnapshot(false, utcNow).LastDisconnectTime);
+            _sessionStats.RecordConnected(reconnect, utcNow);
+            _observedConnection = cfg.ConnectionName;
+            _observedConnected = true;
+            RecordConnected(cfg.ConnectionName);
+        }
+
         private void RunAutoDialTick(YeLinkConfig cfg)
         {
-            if (_manualDisconnectPause)
+            if (IsManualPaused)
             {
-                _daemonState = "已手动断开（点立即拨号恢复）";
+                _daemonState = ManualPauseState();
                 return;
             }
 
@@ -523,11 +732,6 @@ namespace YeLink
             }
             if (preStatus.Connected)
             {
-                if (_authFailures > 0 || _transientFailures > 0)
-                {
-                    _authFailures = 0;
-                    _transientFailures = 0;
-                }
                 _daemonState = "在线守护中";
                 return;
             }
@@ -539,25 +743,26 @@ namespace YeLink
                 return;
             }
 
-            if (DateTime.Now < _nextDialAllowed)
+            DateTime retryAt = NextDialAllowedUtc;
+            DateTime utcNow = DateTime.UtcNow;
+            if (utcNow < retryAt)
             {
-                int left = (int)Math.Ceiling((_nextDialAllowed - DateTime.Now).TotalSeconds);
+                int left = (int)Math.Ceiling((retryAt - utcNow).TotalSeconds);
                 _daemonState = "退避等待中（" + left + "s 后重拨）";
                 return;
             }
 
-            int authLimit = cfg.HasEverConnected ? Math.Max(cfg.MaxAuthFailures, 5) : cfg.MaxAuthFailures;
-            if (_authFailures >= authLimit)
+            if (_authFailures >= AuthFailureLimit(cfg))
             {
                 _daemonState = "已暂停（连续 691 认证失败）";
                 return;
             }
 
             var adapters = NetworkService.GetAdapters();
-            string adapterName;
-            if (cfg.RequirePhysicalAdapter && !NetworkService.IsPhysicalAdapterReady(cfg, out adapterName, adapters))
+            var readiness = NetworkService.CheckPhysicalAdapterReadiness(cfg, adapters);
+            if (cfg.RequirePhysicalAdapter && readiness.State != AdapterReadinessState.Ready)
             {
-                _daemonState = "等待有线网卡就绪";
+                _daemonState = readiness.Detail;
                 return;
             }
 
@@ -609,13 +814,22 @@ namespace YeLink
                     var latest = GetConfig();
                     if (!latest.AutoDialEnabled || !string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
                         return;
-                    if (_manualDisconnectPause)
+                    if (IsManualPaused)
                     {
-                        _daemonState = "已手动断开（点立即拨号恢复）";
+                        _daemonState = ManualPauseState();
                         return;
                     }
+                    string quietSummary = DialSchedulePolicy.FormatSummary(latest, DateTime.Now);
+                    if (quietSummary.Length > 0)
+                    {
+                        _daemonState = quietSummary;
+                        return;
+                    }
+                    if (DateTime.UtcNow < NextDialAllowedUtc || _authFailures >= AuthFailureLimit(latest))
+                        return;
 
                     var lockedStatus = RasEngine.GetStatus(cfg.ConnectionName, entries);
+                    ObserveSession(latest, lockedStatus);
                     if (lockedStatus.QueryFailed)
                     {
                         _daemonState = "RAS 状态查询失败(" + lockedStatus.QueryErrorCode + ")，跳过本轮拨号";
@@ -624,8 +838,7 @@ namespace YeLink
                     }
                     if (lockedStatus.Connected)
                     {
-                        _authFailures = 0;
-                        _transientFailures = 0;
+                        ResetDialBackoff();
                         _daemonState = "在线守护中";
                         return;
                     }
@@ -664,9 +877,8 @@ namespace YeLink
                             return;
                         }
 
-                        _authFailures = 0;
-                        _transientFailures = 0;
-                        RecordConnected(cfg.ConnectionName);
+                        ResetDialBackoff();
+                        ConfirmDialSuccess(latest);
                         _daemonState = "在线守护中";
                         AppLogger.Info("自动拨号成功：" + cfg.ConnectionName);
                         dialSucceeded = true;
@@ -678,14 +890,14 @@ namespace YeLink
                     if (outcome.IsMissingCredential)
                     {
                         _daemonState = "找不到已保存凭据（请补录密码）";
-                        _nextDialAllowed = DateTime.Now.AddMinutes(5);
+                        NextDialAllowedUtc = DateTime.UtcNow.AddMinutes(5);
                         RaiseBalloon("宽带凭据已丢失", "找不到「" + cfg.ConnectionName + "」的密码（可能因旧中文连接被删除），请打开 YeLink 重新保存密码。", true);
                     }
                     else if (outcome.IsAuthError)
                     {
+                        _lastAuthFailureUtc = DateTime.UtcNow;
                         _authFailures++;
-                        int limit = cfg.HasEverConnected ? Math.Max(cfg.MaxAuthFailures, 5) : cfg.MaxAuthFailures;
-                        if (_authFailures >= limit)
+                        if (_authFailures >= AuthFailureLimit(latest))
                         {
                             _daemonState = "已暂停（连续 691 认证失败，防锁号）";
                             AppLogger.Error("连续 " + _authFailures + " 次 691 认证失败，已停止自动重拨。");
@@ -696,7 +908,7 @@ namespace YeLink
                         int wait = cfg.HasEverConnected
                             ? Math.Min(20 * _authFailures, 90)
                             : ComputeBackoff(_authFailures, cfg.RetryBaseSeconds, cfg.RetryMaxSeconds);
-                        _nextDialAllowed = DateTime.Now.AddSeconds(wait);
+                        NextDialAllowedUtc = DateTime.UtcNow.AddSeconds(wait);
                         _daemonState = cfg.HasEverConnected
                             ? "校园网会话冷却中（691），" + wait + "s 后重试"
                             : "认证失败，等待 " + wait + "s 后重试";
@@ -704,13 +916,13 @@ namespace YeLink
                     else if (outcome.IsFatal)
                     {
                         _daemonState = "已停止（配置错误 " + outcome.ErrorCode + "）";
-                        _nextDialAllowed = DateTime.Now.AddMinutes(5);
+                        NextDialAllowedUtc = DateTime.UtcNow.AddMinutes(5);
                     }
                     else
                     {
                         _transientFailures++;
                         int wait = ComputeBackoff(_transientFailures, cfg.RetryBaseSeconds, cfg.RetryMaxSeconds);
-                        _nextDialAllowed = DateTime.Now.AddSeconds(wait);
+                        NextDialAllowedUtc = DateTime.UtcNow.AddSeconds(wait);
                         _daemonState = "线路波动，" + wait + "s 后重拨";
                     }
                     NotifyChanged();
@@ -839,7 +1051,11 @@ namespace YeLink
         public string DisconnectManual()
         {
             // F-05 + P1-5 + #8：先置暂停标志；若此刻有拨号正在阻塞执行，先发一次非阻塞 HangUp 打断在途 RasDialW，再按固定顺序取锁确认终态
-            _manualDisconnectPause = true;
+            lock (_wakeLock)
+            {
+                unchecked { _manualDisconnectRequests++; }
+                _manualDisconnectPause = true;
+            }
             if (_isDialing)
             {
                 YeLinkConfig preCfg = GetConfig();
@@ -857,11 +1073,16 @@ namespace YeLink
                     YeLinkConfig cfg = GetConfig();
                     _manualDisconnectPause = true;
                     _daemonState = "已手动断开（点立即拨号恢复）";
+                    ObserveSession(cfg, RasEngine.GetStatus(cfg.ConnectionName));
                     HangUpResult hu = RasEngine.HangUpDetailed(cfg.ConnectionName, 5000);
                     AppLogger.Info("用户手动断开宽带连接「" + cfg.ConnectionName + "」，已暂停自动重连（结果：" + hu + "）。");
                     NotifyChanged();
                     if (hu == HangUpResult.Disconnected)
+                    {
+                        _sessionStats.RecordDisconnected(SessionStatsTracker.ManualDisconnect, DateTime.UtcNow);
+                        _observedConnected = false;
                         resultMsg = "已断开宽带连接（已暂停自动重连，点「立即拨号」即可恢复）。";
+                    }
                     else if (hu == HangUpResult.StillConnected)
                         resultMsg = "断开指令已发出，但连接在 5 秒内仍未释放（已暂停自动重连，请稍后刷新查看）。";
                     else
@@ -913,6 +1134,7 @@ namespace YeLink
                 {
                     _manualDisconnectPause = false;
                     var status = RasEngine.GetStatus(cfg.ConnectionName, entries);
+                    ObserveSession(cfg, status);
                     if (status.QueryFailed)
                     {
                         innerEx = new InvalidOperationException("无法查询系统拨号状态（RAS 错误 " + status.QueryErrorCode + "），已中止拨号以避免端口冲突。");
@@ -924,9 +1146,7 @@ namespace YeLink
                         return;
                     }
 
-                    _authFailures = 0;
-                    _transientFailures = 0;
-                    _nextDialAllowed = DateTime.MinValue;
+                    ResetDialBackoff();
                     _isDialing = true;
                     _daemonState = "正在拨号…";
                     NotifyChanged();
@@ -954,7 +1174,7 @@ namespace YeLink
                             earlyReturn = "已取消拨号并断开连接。";
                             return;
                         }
-                        RecordConnected(cfg.ConnectionName);
+                        ConfirmDialSuccess(cfg);
                         _daemonState = "在线守护中";
                         dialOk = true;
                     }
@@ -964,6 +1184,7 @@ namespace YeLink
                     }
                     else
                     {
+                        if (outcome.IsAuthError) _lastAuthFailureUtc = DateTime.UtcNow;
                         innerEx = new InvalidOperationException("拨号失败 [" + outcome.ErrorCode + "]：" + outcome.Message);
                     }
                 }
@@ -990,6 +1211,8 @@ namespace YeLink
 
         public string SwitchFromOldPppoeAndDial()
         {
+            int disconnectRequests;
+            lock (_wakeLock) disconnectRequests = _manualDisconnectRequests;
             string result = null;
             if (!FileSafe.TryRunWithNamedMutex(AppMeta.DialMutex, 3000, () =>
             {
@@ -997,6 +1220,8 @@ namespace YeLink
                 {
                     var cfg = GetConfig();
                     string target = cfg.ConnectionName;
+                    bool attemptedDial = false;
+                    bool cancelled = false;
                     result = SwitchValidated(
                         () =>
                         {
@@ -1019,6 +1244,7 @@ namespace YeLink
                             RequireSwitchCredential(available);
                             return () =>
                             {
+                                attemptedDial = true;
                                 _isDialing = true;
                                 try
                                 {
@@ -1035,11 +1261,51 @@ namespace YeLink
                                 throw new InvalidOperationException("目标宽带已改变，旧线路保持现状。");
                             return RasEngine.GetStatus(target);
                         },
-                        old => RasEngine.HangUpDetailed(old, 6000),
-                        old => RasEngine.GetStatus(old));
-                    _manualDisconnectPause = false;
+                        old =>
+                        {
+                            var hangup = RasEngine.HangUpDetailed(old, 6000);
+                            if (hangup == HangUpResult.Disconnected)
+                            {
+                                DateTime utcNow = DateTime.UtcNow;
+                                _sessionStats.RecordConnected(false, utcNow);
+                                _sessionStats.RecordDisconnected(SessionStatsTracker.ConnectionSwitch, utcNow);
+                                _observedConnection = target;
+                                _observedConnected = false;
+                            }
+                            return hangup;
+                        },
+                        old => RasEngine.GetStatus(old),
+                        () =>
+                        {
+                            lock (_wakeLock)
+                                return _manualDisconnectPause && _manualDisconnectRequests != disconnectRequests;
+                        },
+                        () =>
+                        {
+                            cancelled = true;
+                        });
+                    lock (_wakeLock)
+                    {
+                        cancelled |= _manualDisconnectPause && _manualDisconnectRequests != disconnectRequests;
+                        if (!cancelled)
+                            _manualDisconnectPause = false;
+                    }
+                    if (cancelled)
+                    {
+                        if (attemptedDial) RasEngine.HangUpDetailed(target, 4000);
+                        _daemonState = ManualPauseState();
+                        AppLogger.Info("已按用户请求取消宽带切换拨号。");
+                        NotifyChanged();
+                        result = "已取消宽带切换拨号。";
+                        return;
+                    }
                     ResetDialBackoff();
-                    RecordConnected(target);
+                    if (attemptedDial) ConfirmDialSuccess(cfg);
+                    else
+                    {
+                        ObserveSession(cfg, new RasStatusInfo { Connected = true, StateCode = 8192 });
+                        RecordConnected(target);
+                    }
                     _daemonState = "在线守护中";
                     string policy;
                     var latest = GetConfig();
@@ -1061,11 +1327,17 @@ namespace YeLink
         }
 
         internal static string SwitchValidated(Func<Func<RasDialOutcome>> validateTarget, Func<RasStatusInfo> readTarget,
-            Func<string, HangUpResult> disconnect, Func<string, RasStatusInfo> readOld)
+            Func<string, HangUpResult> disconnect, Func<string, RasStatusInfo> readOld,
+            Func<bool> isCancelled = null, Action onCancelled = null)
         {
             var dial = validateTarget();
             var status = readTarget();
             if (status.QueryFailed) throw new InvalidOperationException("无法确认线路状态，旧线路保持现状。");
+            if (isCancelled != null && isCancelled())
+            {
+                if (onCancelled != null) onCancelled();
+                return "已取消宽带切换。";
+            }
             if (status.Connected) return "目标宽带已在线。";
             if (status.StateCode != 8193) throw new InvalidOperationException("目标宽带正在连接，旧线路保持现状。");
             string old = status.ActiveOtherPppoe;
@@ -1073,7 +1345,17 @@ namespace YeLink
             {
                 if (!string.IsNullOrEmpty(old) && disconnect(old) != HangUpResult.Disconnected)
                     throw new InvalidOperationException("无法确认旧宽带已断开。");
+                if (isCancelled != null && isCancelled())
+                {
+                    if (onCancelled != null) onCancelled();
+                    return "已取消宽带切换。";
+                }
                 var outcome = dial();
+                if (isCancelled != null && isCancelled())
+                {
+                    if (onCancelled != null) onCancelled();
+                    return "已取消宽带切换拨号。";
+                }
                 if (outcome.ErrorCode != 0)
                     throw new InvalidOperationException("目标拨号失败（" + outcome.ErrorCode + "）：" + outcome.Message);
                 return "目标宽带已连接。";
@@ -1157,11 +1439,17 @@ namespace YeLink
             return "已备份并安全删除旧宽带「" + clean + "」。";
         }
 
-        public AppSnapshot BuildSnapshot(string currentExePath = null, bool forceRefreshAutostart = false)
+        public AppSnapshot BuildSnapshot(bool forceFresh)
+        {
+            return BuildSnapshot(null, forceFresh, forceFresh);
+        }
+
+        public AppSnapshot BuildSnapshot(string currentExePath = null, bool forceRefreshAutostart = false, bool forceRefreshAdapters = false)
         {
             YeLinkConfig cfg = GetConfig();
             var pbkEntries = RasEngine.ListPhonebookEntries();
-            var adapters = NetworkService.GetAdapters();
+            var adapters = NetworkService.GetAdapters(forceRefreshAdapters);
+            var adapter = NetworkService.CheckPhysicalAdapterReadiness(cfg, adapters);
 
             bool curExists = pbkEntries.Any(e => string.Equals(e.Name, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase));
 
@@ -1256,6 +1544,10 @@ namespace YeLink
             var chineseEntries = pbkEntries.Where(e => e.IsPppoe && e.HasNonAscii).Select(e => e.Name).ToList();
             var proxyDiag = ProxyRepairService.Diagnose(cfg.ConnectionName, pbkEntries);
             var autoSt = AutostartService.GetStatusCached(currentExePath, forceRefreshAutostart);
+            DateTime utcNow = DateTime.UtcNow;
+            string quietSummary = DialSchedulePolicy.FormatSummary(cfg, utcNow.ToLocalTime());
+            bool boundMissing = adapter.State == AdapterReadinessState.BoundMissing;
+            int authFailures = _authFailures;
 
             return new AppSnapshot
             {
@@ -1285,7 +1577,16 @@ namespace YeLink
                 ConflictingDialer = autoSt.ConflictingDialer ?? "",
                 DaemonState = _daemonState,
                 IsDialing = _isDialing,
-                AuthFailures = _authFailures,
+                AuthFailures = authFailures,
+                BoundAdapterMissing = boundMissing,
+                BoundAdapterStatus = string.IsNullOrEmpty(adapter.BoundName) ? "auto" :
+                    boundMissing ? "missing" : adapter.State == AdapterReadinessState.Ready ? "ready" : "unplugged",
+                QuietHoursActive = quietSummary.Length > 0,
+                QuietHoursSummary = quietSummary,
+                ManualPauseActive = IsManualPaused,
+                AuthLockoutPaused = authFailures >= AuthFailureLimit(cfg),
+                AutoRepairedNotice = _autoRepairedNotice,
+                SessionStats = _sessionStats.GetSnapshot(ras.Connected, utcNow),
                 Logs = AppLogger.GetRecent(80)
             };
         }

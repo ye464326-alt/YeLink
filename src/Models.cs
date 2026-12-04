@@ -120,64 +120,68 @@ namespace YeLink
         [DataMember(Name = "configVersion")]
         public int ConfigVersion { get; set; }
 
+        [DataMember(Name = "quietHoursEnabled")]
+        public bool QuietHoursEnabled { get; set; }
+
+        [DataMember(Name = "quietHoursStart")]
+        public string QuietHoursStart { get; set; }
+
+        [DataMember(Name = "quietHoursEnd")]
+        public string QuietHoursEnd { get; set; }
+
+        [DataMember(Name = "autoReset691AfterQuietHours")]
+        public bool AutoReset691AfterQuietHours { get; set; }
+
         public const int CurrentConfigVersion = 3;
+        internal const string DefaultQuietHoursStart = "23:30";
+        internal const string DefaultQuietHoursEnd = "06:00";
 
         public static YeLinkConfig CreateDefault()
         {
-            return new YeLinkConfig
-            {
-                ConnectionName = "Broadband",
-                AutoDialEnabled = true,
-                ProxySyncEnabled = false,
-                CheckIntervalSeconds = 8,
-                RetryBaseSeconds = 5,
-                RetryMaxSeconds = 300,
-                MaxAuthFailures = 3,
-                RequirePhysicalAdapter = true,
-                PhysicalAdapterName = "",
-                SkipWhenOtherPhysicalInternet = true,
-                AutostartDelaySeconds = 5,
-                MinimizeToTray = false,
-                Theme = "light",
-                UseWindowsSavedCredential = false,
-                CredentialSourceEntry = "",
-                BootMode = "oneshot",
-                HasEverConnected = false,
-                AutoRescueDeadProxy = false,
-                ProxyClientPath = "",
-                DirectProbeUrl = AppMeta.DefaultDirectProbeUrl,
-                ProxyProbeUrl = AppMeta.DefaultProxyProbeUrl,
-                ConfigVersion = CurrentConfigVersion
-            };
+            var config = new YeLinkConfig();
+            config.SetDefaults();
+            return config;
+        }
+
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            SetDefaults();
+        }
+
+        private void SetDefaults()
+        {
+            ConnectionName = "Broadband";
+            AutoDialEnabled = true;
+            ProxySyncEnabled = false;
+            CheckIntervalSeconds = 8;
+            RetryBaseSeconds = 5;
+            RetryMaxSeconds = 300;
+            MaxAuthFailures = 3;
+            RequirePhysicalAdapter = true;
+            PhysicalAdapterName = "";
+            SkipWhenOtherPhysicalInternet = true;
+            AutostartDelaySeconds = 5;
+            MinimizeToTray = false;
+            Theme = "light";
+            UseWindowsSavedCredential = false;
+            CredentialSourceEntry = "";
+            BootMode = "oneshot";
+            HasEverConnected = false;
+            AutoRescueDeadProxy = false;
+            ProxyClientPath = "";
+            DirectProbeUrl = AppMeta.DefaultDirectProbeUrl;
+            ProxyProbeUrl = AppMeta.DefaultProxyProbeUrl;
+            ConfigVersion = CurrentConfigVersion;
+            QuietHoursEnabled = false;
+            QuietHoursStart = DefaultQuietHoursStart;
+            QuietHoursEnd = DefaultQuietHoursEnd;
+            AutoReset691AfterQuietHours = true;
         }
 
         public YeLinkConfig Clone()
         {
-            return new YeLinkConfig
-            {
-                ConnectionName = ConnectionName,
-                AutoDialEnabled = AutoDialEnabled,
-                ProxySyncEnabled = ProxySyncEnabled,
-                CheckIntervalSeconds = CheckIntervalSeconds,
-                RetryBaseSeconds = RetryBaseSeconds,
-                RetryMaxSeconds = RetryMaxSeconds,
-                MaxAuthFailures = MaxAuthFailures,
-                RequirePhysicalAdapter = RequirePhysicalAdapter,
-                PhysicalAdapterName = PhysicalAdapterName,
-                SkipWhenOtherPhysicalInternet = SkipWhenOtherPhysicalInternet,
-                AutostartDelaySeconds = AutostartDelaySeconds,
-                MinimizeToTray = MinimizeToTray,
-                Theme = Theme,
-                UseWindowsSavedCredential = UseWindowsSavedCredential,
-                CredentialSourceEntry = CredentialSourceEntry,
-                BootMode = BootMode,
-                HasEverConnected = HasEverConnected,
-                AutoRescueDeadProxy = AutoRescueDeadProxy,
-                ProxyClientPath = ProxyClientPath,
-                DirectProbeUrl = DirectProbeUrl,
-                ProxyProbeUrl = ProxyProbeUrl,
-                ConfigVersion = ConfigVersion
-            };
+            return (YeLinkConfig)MemberwiseClone();
         }
 
         public static string SanitizeHttpUrl(string candidate, string fallback)
@@ -205,6 +209,8 @@ namespace YeLink
             ProxyClientPath = ProxyClientPath.Trim();
             DirectProbeUrl = SanitizeHttpUrl(DirectProbeUrl, AppMeta.DefaultDirectProbeUrl);
             ProxyProbeUrl = SanitizeHttpUrl(ProxyProbeUrl, AppMeta.DefaultProxyProbeUrl);
+            QuietHoursStart = DialSchedulePolicy.NormalizeTimeString(QuietHoursStart, DefaultQuietHoursStart);
+            QuietHoursEnd = DialSchedulePolicy.NormalizeTimeString(QuietHoursEnd, DefaultQuietHoursEnd);
             if (CheckIntervalSeconds < 3) CheckIntervalSeconds = 3;
             if (CheckIntervalSeconds > 300) CheckIntervalSeconds = 300;
             if (RetryBaseSeconds < 2) RetryBaseSeconds = 2;
@@ -458,6 +464,7 @@ namespace YeLink
         [DataMember(Name = "connected")] public bool Connected { get; set; }
         [DataMember(Name = "queryFailed")] public bool QueryFailed { get; set; }
         [DataMember(Name = "queryErrorCode")] public int QueryErrorCode { get; set; }
+        internal int ConnectionErrorCode { get; set; }
         [DataMember(Name = "stateCode")] public int StateCode { get; set; }
         [DataMember(Name = "stateText")] public string StateText { get; set; }
         [DataMember(Name = "ipv4")] public string Ipv4 { get; set; }
@@ -526,6 +533,18 @@ namespace YeLink
     }
 
     [DataContract]
+    public class SessionStatsSnapshot
+    {
+        [DataMember(Name = "connectedSinceUtc")] public string ConnectedSinceUtc { get; set; }
+        [DataMember(Name = "currentSessionSeconds")] public long CurrentSessionSeconds { get; set; }
+        [DataMember(Name = "todayReconnects")] public int TodayReconnects { get; set; }
+        [DataMember(Name = "totalReconnects")] public int TotalReconnects { get; set; }
+        [DataMember(Name = "todayDrops")] public int TodayDrops { get; set; }
+        [DataMember(Name = "lastDisconnectReason")] public string LastDisconnectReason { get; set; }
+        [DataMember(Name = "lastDisconnectTime")] public string LastDisconnectTime { get; set; }
+    }
+
+    [DataContract]
     public class AppSnapshot
     {
         [DataMember(Name = "snapshotSeq")] public long SnapshotSeq { get; set; }
@@ -555,6 +574,14 @@ namespace YeLink
         [DataMember(Name = "daemonState")] public string DaemonState { get; set; }
         [DataMember(Name = "isDialing")] public bool IsDialing { get; set; }
         [DataMember(Name = "authFailures")] public int AuthFailures { get; set; }
+        [DataMember(Name = "boundAdapterMissing")] public bool BoundAdapterMissing { get; set; }
+        [DataMember(Name = "boundAdapterStatus")] public string BoundAdapterStatus { get; set; }
+        [DataMember(Name = "quietHoursActive")] public bool QuietHoursActive { get; set; }
+        [DataMember(Name = "quietHoursSummary")] public string QuietHoursSummary { get; set; }
+        [DataMember(Name = "manualPauseActive")] public bool ManualPauseActive { get; set; }
+        [DataMember(Name = "authLockoutPaused")] public bool AuthLockoutPaused { get; set; }
+        [DataMember(Name = "autoRepairedNotice")] public string AutoRepairedNotice { get; set; }
+        [DataMember(Name = "sessionStats")] public SessionStatsSnapshot SessionStats { get; set; }
         [DataMember(Name = "logs")] public List<LogEntry> Logs { get; set; }
     }
 
@@ -588,6 +615,12 @@ namespace YeLink
         [DataMember(Name = "clearProxyClient")] public bool? ClearProxyClient { get; set; }
         [DataMember(Name = "restoreKind")] public string RestoreKind { get; set; }
         [DataMember(Name = "includeOrphanNonAscii")] public bool? IncludeOrphanNonAscii { get; set; }
+        [DataMember(Name = "quietHoursEnabled")] public bool? QuietHoursEnabled { get; set; }
+        [DataMember(Name = "quietHoursStart")] public string QuietHoursStart { get; set; }
+        [DataMember(Name = "quietHoursEnd")] public string QuietHoursEnd { get; set; }
+        [DataMember(Name = "autoReset691AfterQuietHours")] public bool? AutoReset691AfterQuietHours { get; set; }
+        [DataMember(Name = "backupId")] public string BackupId { get; set; }
+        [DataMember(Name = "paused")] public bool? Paused { get; set; }
     }
 
     [DataContract]
