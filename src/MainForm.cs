@@ -263,7 +263,7 @@ namespace YeLink
             {
                 _lastTrayTone = tone;
                 Color c = tone == "ok"
-                    ? Color.FromArgb(13, 122, 111)
+                    ? Color.FromArgb(50, 173, 230)
                     : (tone == "warn" ? Color.FromArgb(217, 119, 6) : Color.FromArgb(220, 38, 38));
                 IntPtr oldHandle = _trayIconHandle;
                 _trayIcon.Icon = CreateTintedIcon(c, out _trayIconHandle);
@@ -933,7 +933,7 @@ namespace YeLink
             catch
             {
             }
-            return CreateTintedIcon(Color.FromArgb(0, 137, 102), out _appIconHandle);
+            return CreateTintedIcon(Color.FromArgb(50, 173, 230), out _appIconHandle);
         }
 
         private static Icon CreateTintedIcon(Color color, out IntPtr handle)
