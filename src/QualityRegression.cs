@@ -27,6 +27,7 @@ namespace YeLink
             Check("11 FULL_PROXY_READBACK", ProxyReadback, ref ok);
             Check("12 PROBE_PATH_REPORTING", ProbeReporting, ref ok);
             Check("13 MIGRATION_CORRUPT_VAULT_PREFLIGHT", () => MigrationRejectsCorruptVault(root), ref ok);
+            if (!BackupProbeRegression.Run(root)) ok = false;
             return ok;
         }
 

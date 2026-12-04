@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -31,8 +32,19 @@ namespace YeLink
     public static class ProxyRepairService
     {
         private static readonly object ProxyWriteLock = new object();
+        private static readonly object DiagnoseCacheLock = new object();
+        private static readonly string[] ProxyFingerprintValues = { "ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL", "AutoDetect" };
+        private static long diagnoseCacheRevision;
+        private static DiagnoseCacheEntry diagnoseCache;
         private const string InternetSettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        private const string ConnectionsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
+        internal const string ConnectionsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
+
+        private sealed class DiagnoseCacheEntry
+        {
+            public Tuple<string, string, string> Key;
+            public Stopwatch Age;
+            public ProxyDiagnosticInfo Result;
+        }
 
         private const int INTERNET_OPTION_REFRESH = 37;
         private const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
@@ -256,6 +268,89 @@ namespace YeLink
         }
 
         public static ProxyDiagnosticInfo Diagnose(string targetConnectionName, List<PhonebookEntryInfo> preloadedEntries = null)
+        {
+            return GetDiagnosis(targetConnectionName, 0, ReadSystemProxyFingerprint, () => DiagnoseCore(targetConnectionName, preloadedEntries));
+        }
+
+        public static ProxyDiagnosticInfo DiagnoseCached(string targetConnection, int maxAgeMs = 12000)
+        {
+            return DiagnoseCached(targetConnection, maxAgeMs, ReadSystemProxyFingerprint, () => DiagnoseCore(targetConnection, null));
+        }
+
+        internal static ProxyDiagnosticInfo DiagnoseCached(string targetConnection, int maxAgeMs,
+            Func<string> readFingerprint, Func<ProxyDiagnosticInfo> diagnose)
+        {
+            return GetDiagnosis(targetConnection, maxAgeMs, readFingerprint, diagnose);
+        }
+
+        public static void InvalidateDiagnoseCache()
+        {
+            lock (DiagnoseCacheLock)
+            {
+                diagnoseCache = null;
+                diagnoseCacheRevision++;
+            }
+        }
+
+        private static ProxyDiagnosticInfo GetDiagnosis(string targetConnection, int maxAgeMs,
+            Func<string> readFingerprint, Func<ProxyDiagnosticInfo> diagnose)
+        {
+            long revision;
+            string fingerprint;
+            Tuple<string, string, string> key;
+            lock (DiagnoseCacheLock)
+            {
+                fingerprint = readFingerprint();
+                key = Tuple.Create(AppMeta.DataDir, targetConnection ?? "", fingerprint);
+                if (fingerprint != null && diagnoseCache != null && diagnoseCache.Key.Equals(key) &&
+                    diagnoseCache.Age.Elapsed.TotalMilliseconds < maxAgeMs)
+                    return diagnoseCache.Result;
+                revision = ++diagnoseCacheRevision;
+            }
+
+            ProxyDiagnosticInfo result = diagnose();
+            lock (DiagnoseCacheLock)
+            {
+                // An overlapping refresh or mutation must not publish an older diagnosis.
+                if (revision == diagnoseCacheRevision && fingerprint != null)
+                    diagnoseCache = new DiagnoseCacheEntry { Key = key, Age = Stopwatch.StartNew(), Result = result };
+            }
+            return result;
+        }
+
+        private static string ReadSystemProxyFingerprint()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, false))
+                {
+                    if (key == null) return "";
+                    var fingerprint = new StringBuilder();
+                    foreach (string name in ProxyFingerprintValues)
+                    {
+                        object value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        if (value == null)
+                        {
+                            fingerprint.Append('-');
+                            continue;
+                        }
+                        var bytes = value as byte[];
+                        var strings = value as string[];
+                        string raw = bytes != null ? Convert.ToBase64String(bytes) :
+                            strings != null ? string.Join("\0", strings) : Convert.ToString(value, CultureInfo.InvariantCulture);
+                        fingerprint.Append(value.GetType().Name).Append(':').Append(raw.Length).Append(':').Append(raw);
+                    }
+                    return fingerprint.ToString();
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!(ex is IOException) && !(ex is UnauthorizedAccessException) && !(ex is System.Security.SecurityException)) throw;
+                return null;
+            }
+        }
+
+        private static ProxyDiagnosticInfo DiagnoseCore(string targetConnectionName, List<PhonebookEntryInfo> preloadedEntries)
         {
             ProxyOptions system;
             bool readSystem = TryReadSystemOptions(out system);
@@ -659,14 +754,18 @@ namespace YeLink
             if (enablePersistentSync && preDiag.HasEffectiveSystemProxy && preDiag.ProxyPortListening && !cfg.ProxySyncEnabled)
             {
                 bool enabled = false;
-                ConfigStore.UpdateIf(latest =>
+                try
                 {
-                    if (latest.ProxySyncEnabled || !string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
-                        return false;
-                    latest.ProxySyncEnabled = true;
-                    enabled = true;
-                    return true;
-                });
+                    ConfigStore.UpdateIf(latest =>
+                    {
+                        if (latest.ProxySyncEnabled || !string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        latest.ProxySyncEnabled = true;
+                        enabled = true;
+                        return true;
+                    });
+                }
+                finally { InvalidateDiagnoseCache(); }
                 configChanged = enabled;
                 if (enabled) detail += "（已自动开启宽带代理同步，避免被切回直连）";
             }
@@ -707,23 +806,27 @@ namespace YeLink
 
         private static bool WriteVerifiedConnection(string connectionName, ProxyOptions desired, out string detail)
         {
-            int error;
-            if (!SetWinInetConnectionOptions(connectionName, desired.Flags, desired.Server, desired.Bypass, desired.Pac, out error))
+            try
             {
-                detail = "WinINet 写入宽带代理失败（错误 " + error + "）。";
-                return false;
+                int error;
+                if (!SetWinInetConnectionOptions(connectionName, desired.Flags, desired.Server, desired.Bypass, desired.Pac, out error))
+                {
+                    detail = "WinINet 写入宽带代理失败（错误 " + error + "）。";
+                    return false;
+                }
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                ProxyOptions current;
+                bool exists = ReadSingleConnectionEntry(connectionName, null) != null;
+                if (!TryReadConnectionOptions(connectionName, out current) || !MatchProxyReadback(desired, current, exists))
+                {
+                    detail = "WinINet 写入后无法确认目标宽带代理配置，或回读项目不一致。";
+                    return false;
+                }
+                detail = HasProxy(desired.Flags) ? "已同步并核对宽带代理设置。" : "已核对宽带直连设置。";
+                return true;
             }
-            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-            ProxyOptions current;
-            bool exists = ReadSingleConnectionEntry(connectionName, null) != null;
-            if (!TryReadConnectionOptions(connectionName, out current) || !MatchProxyReadback(desired, current, exists))
-            {
-                detail = "WinINet 写入后无法确认目标宽带代理配置，或回读项目不一致。";
-                return false;
-            }
-            detail = HasProxy(desired.Flags) ? "已同步并核对宽带代理设置。" : "已核对宽带直连设置。";
-            return true;
+            finally { InvalidateDiagnoseCache(); }
         }
 
         internal static bool CanRepairAffectedProxy(ProxyOptions observed, ProxyOptions current, ProxyOptions target, ProxyHealth health)
@@ -757,13 +860,35 @@ namespace YeLink
 
         public static string CreateBackupFolder()
         {
-            var config = ConfigStore.ReadForBackup();
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-            string dir = Path.Combine(AppMeta.BackupDir, stamp);
-            Directory.CreateDirectory(dir);
-            FileSafe.AtomicWriteAllText(Path.Combine(dir, "config.json.bak"), JsonHelper.Serialize(config), new UTF8Encoding(false));
-            PruneOldBackups(20);
-            return dir;
+            lock (ProxyWriteLock)
+            {
+                try
+                {
+                    string directory = BackupStore.CreateConfigBackupFolder();
+                    PruneOldBackups(20);
+                    return directory;
+                }
+                finally { InvalidateDiagnoseCache(); }
+            }
+        }
+
+        public static string CreateBackupSnapshot(bool includePhonebook = false)
+        {
+            return CreateBackupSnapshot(includePhonebook, "手动快照");
+        }
+
+        public static string CreateBackupSnapshot(bool includePhonebook, string note)
+        {
+            lock (ProxyWriteLock)
+            {
+                try
+                {
+                    string directory = BackupStore.CreateSnapshot(includePhonebook, note);
+                    PruneOldBackups(20);
+                    return directory;
+                }
+                finally { InvalidateDiagnoseCache(); }
+            }
         }
 
         /// <summary>
@@ -833,6 +958,7 @@ namespace YeLink
             {
                 AppLogger.Warn("执行备份轮转清理异常：" + ex.Message);
             }
+            finally { InvalidateDiagnoseCache(); }
         }
 
         public static bool BackupConnectionsRegistry(string backupDir)
@@ -886,6 +1012,7 @@ namespace YeLink
                 AppLogger.Error("备份 Connections 注册表异常：" + ex.Message);
                 return false;
             }
+            finally { InvalidateDiagnoseCache(); }
         }
 
         public static bool BackupInternetSettingsRoot(string backupDir, out string error)
@@ -937,6 +1064,7 @@ namespace YeLink
                 AppLogger.Error("备份系统代理根值失败：" + ex.Message);
                 return false;
             }
+            finally { InvalidateDiagnoseCache(); }
         }
 
         public static bool BackupProxyState(string backupDir, out string error)
@@ -963,6 +1091,7 @@ namespace YeLink
             {
                 AppLogger.Warn("写入备份指纹失败：" + ex.Message);
             }
+            finally { InvalidateDiagnoseCache(); }
             return true;
         }
 
@@ -1026,51 +1155,55 @@ namespace YeLink
         {
             lock (ProxyWriteLock)
             {
-                bool pbkReadFailed;
-                var pbkEntries = RasEngine.ListPhonebookEntries(out pbkReadFailed);
-                var validPbk = new HashSet<string>(
-                    pbkEntries.Select(e => e.Name),
-                    StringComparer.OrdinalIgnoreCase);
-
-                if (pbkReadFailed || validPbk.Count == 0)
+                try
                 {
-                    backupDir = "";
-                    AppLogger.Warn("电话簿读取失败或条目为空，已中止注册表乱码清理以防误删正常中文连接。");
-                    return 0;
-                }
+                    bool pbkReadFailed;
+                    var pbkEntries = RasEngine.ListPhonebookEntries(out pbkReadFailed);
+                    var validPbk = new HashSet<string>(
+                        pbkEntries.Select(e => e.Name),
+                        StringComparer.OrdinalIgnoreCase);
 
-                backupDir = CreateBackupFolder();
-                string bakErr;
-                if (!BackupProxyState(backupDir, out bakErr))
-                {
-                    throw new InvalidOperationException("清理前备份注册表失败，已中止删除操作：" + bakErr);
-                }
-
-                int removed = 0;
-                using (RegistryKey connKey = Registry.CurrentUser.OpenSubKey(ConnectionsKey, true))
-                {
-                    if (connKey != null)
+                    if (pbkReadFailed || validPbk.Count == 0)
                     {
-                        foreach (string valName in connKey.GetValueNames().ToList())
+                        backupDir = "";
+                        AppLogger.Warn("电话簿读取失败或条目为空，已中止注册表乱码清理以防误删正常中文连接。");
+                        return 0;
+                    }
+
+                    backupDir = CreateBackupFolder();
+                    string bakErr;
+                    if (!BackupProxyState(backupDir, out bakErr))
+                    {
+                        throw new InvalidOperationException("清理前备份注册表失败，已中止删除操作：" + bakErr);
+                    }
+
+                    int removed = 0;
+                    using (RegistryKey connKey = Registry.CurrentUser.OpenSubKey(ConnectionsKey, true))
+                    {
+                        if (connKey != null)
                         {
-                            bool match = IsConfirmedMojibakeKey(valName, validPbk) ||
-                                (includeOrphanNonAscii && IsOrphanNonAsciiKey(valName, validPbk));
-                            if (match)
+                            foreach (string valName in connKey.GetValueNames().ToList())
                             {
-                                connKey.DeleteValue(valName, false);
-                                removed++;
-                                AppLogger.Info("已清理代理注册表异常项：" + valName);
+                                bool match = IsConfirmedMojibakeKey(valName, validPbk) ||
+                                    (includeOrphanNonAscii && IsOrphanNonAsciiKey(valName, validPbk));
+                                if (match)
+                                {
+                                    connKey.DeleteValue(valName, false);
+                                    removed++;
+                                    AppLogger.Info("已清理代理注册表异常项：" + valName);
+                                }
                             }
                         }
                     }
-                }
 
-                if (removed > 0)
-                {
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                    if (removed > 0)
+                    {
+                        InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                        InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                    }
+                    return removed;
                 }
-                return removed;
+                finally { InvalidateDiagnoseCache(); }
             }
         }
 
@@ -1087,7 +1220,11 @@ namespace YeLink
         {
             lock (ProxyWriteLock)
             {
-                return MigrateWithBackup(sourceName, targetName, config, out needPasswordInput, out detectedUsername);
+                try
+                {
+                    return MigrateWithBackup(sourceName, targetName, config, out needPasswordInput, out detectedUsername);
+                }
+                finally { InvalidateDiagnoseCache(); }
             }
         }
 
@@ -1227,41 +1364,7 @@ namespace YeLink
 
         internal static string SelectRestorableBackup(string root, bool requirePhonebook)
         {
-            if (!Directory.Exists(root)) return null;
-            return Directory.GetDirectories(root).OrderByDescending(Path.GetFileName)
-                .FirstOrDefault(dir => IsRestorableBackup(dir, requirePhonebook));
-        }
-
-        private static bool IsRestorableBackup(string directory, bool requirePhonebook)
-        {
-            try
-            {
-                string config = File.ReadAllText(Path.Combine(directory, "config.json.bak"), Encoding.UTF8);
-                var cfg = JsonHelper.Deserialize<YeLinkConfig>(config);
-                if (cfg == null || !config.Contains("\"configVersion\"") || !config.Contains("\"connectionName\"")) return false;
-                string root = File.ReadAllText(Path.Combine(directory, "internet_settings_root.json"), Encoding.UTF8);
-                var settings = JsonHelper.Deserialize<InternetSettingsRootBackup>(root);
-                if (settings == null || !new[] { "hasProxyEnable", "hasProxyServer", "hasProxyOverride", "hasAutoConfigUrl", "hasAutoDetect" }
-                    .All(key => root.Contains("\"" + key + "\""))) return false;
-                string registry = File.ReadAllText(Path.Combine(directory, "connections_backup.reg"));
-                if (!registry.StartsWith("Windows Registry Editor Version 5.00", StringComparison.Ordinal) ||
-                    registry.IndexOf(@"[HKEY_CURRENT_USER\" + ConnectionsKey + "]", StringComparison.OrdinalIgnoreCase) < 0) return false;
-                string phonebook = Path.Combine(directory, "rasphone.pbk.bak");
-                string originFile = Path.Combine(directory, "rasphone_origin.txt");
-                if (!requirePhonebook && !File.Exists(phonebook) && !File.Exists(originFile)) return true;
-                if (!File.Exists(phonebook) || !File.Exists(originFile)) return false;
-                string origin = File.ReadAllText(originFile, Encoding.UTF8).Trim();
-                if (!string.Equals(origin, RasEngine.UserPhonebookPath, StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(origin, RasEngine.AllUsersPhonebookPath, StringComparison.OrdinalIgnoreCase)) return false;
-                Encoding encoding;
-                return RasEngine.ParsePhonebookText(RasEngine.ReadTextDetectEncoding(phonebook, out encoding), phonebook, false).Count > 0;
-            }
-            catch (Exception ex)
-            {
-                if (!(ex is IOException) && !(ex is UnauthorizedAccessException) &&
-                    !(ex is SerializationException) && !(ex is ArgumentException) && !(ex is System.Xml.XmlException)) throw;
-                return false;
-            }
+            return BackupStore.SelectLatestRestorableBackup(root, requirePhonebook);
         }
 
         private static bool RestoreInternetSettingsRoot(string rootJsonPath, out string error)
@@ -1312,128 +1415,134 @@ namespace YeLink
 
         public static string RestoreLatestBackup(string restoreKind = "latest")
         {
+            return RestoreBackupById(null, restoreKind);
+        }
+
+        public static string RestoreBackupById(string backupId, string restoreKind)
+        {
             lock (ProxyWriteLock)
             {
-                bool requirePhonebook = string.Equals(restoreKind, "phonebook", StringComparison.OrdinalIgnoreCase);
-                string chosen = SelectRestorableBackup(AppMeta.BackupDir, requirePhonebook);
-                if (chosen == null)
-                    throw new InvalidOperationException(requirePhonebook ? "没有完整的电话簿回滚备份。" : "没有完整的代理回滚备份。");
-
-                var restored = new List<string>();
-                var failures = new List<string>();
-
-                string pbkBak = Path.Combine(chosen, "rasphone.pbk.bak");
-                string pbkOriginFile = Path.Combine(chosen, "rasphone_origin.txt");
-                if (File.Exists(pbkBak) && File.Exists(pbkOriginFile))
+                try
                 {
-                    string originPath = File.ReadAllText(pbkOriginFile, Encoding.UTF8).Trim();
-                    if (!string.IsNullOrEmpty(originPath) &&
-                        string.Equals(Path.GetFileName(originPath), "rasphone.pbk", StringComparison.OrdinalIgnoreCase))
-                    {
-                        int preservedNew = RasEngine.MergeRestorePhonebook(pbkBak, originPath);
-                        restored.Add(preservedNew > 0
-                            ? ("电话簿 rasphone.pbk（已保留 " + preservedNew + " 个新建连接）")
-                            : "电话簿 rasphone.pbk");
-                    }
-                    else
-                    {
-                        failures.Add("电话簿还原目标路径校验失败");
-                    }
-                }
+                    bool requirePhonebook = string.Equals(restoreKind, "phonebook", StringComparison.OrdinalIgnoreCase);
+                    string chosen = BackupStore.ResolveRestorableBackupDir(backupId, requirePhonebook);
 
-                string regBak = Path.Combine(chosen, "connections_backup.reg");
-                if (File.Exists(regBak))
-                {
-                    var fi = new FileInfo(regBak);
-                    if (fi.Length == 0)
+                    var restored = new List<string>();
+                    var failures = new List<string>();
+
+                    string pbkBak = Path.Combine(chosen, "rasphone.pbk.bak");
+                    string pbkOriginFile = Path.Combine(chosen, "rasphone_origin.txt");
+                    if (File.Exists(pbkBak) && File.Exists(pbkOriginFile))
                     {
-                        failures.Add("代理连接注册表备份为空");
+                        string originPath = File.ReadAllText(pbkOriginFile, Encoding.UTF8).Trim();
+                        if (BackupStore.IsAllowedPhonebookOrigin(originPath))
+                        {
+                            int preservedNew = RasEngine.MergeRestorePhonebook(pbkBak, originPath);
+                            restored.Add(preservedNew > 0
+                                ? ("电话簿 rasphone.pbk（已保留 " + preservedNew + " 个新建连接）")
+                                : "电话簿 rasphone.pbk");
+                        }
+                        else
+                        {
+                            failures.Add("电话簿还原目标路径校验失败");
+                        }
                     }
-                    else
+
+                    string regBak = Path.Combine(chosen, "connections_backup.reg");
+                    if (File.Exists(regBak))
                     {
-                        var psi = new ProcessStartInfo
+                        var fi = new FileInfo(regBak);
+                        if (fi.Length == 0)
                         {
-                            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\reg.exe"),
-                            Arguments = "import \"" + regBak + "\"",
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            RedirectStandardError = true
-                        };
-                        using (Process p = Process.Start(psi))
+                            failures.Add("代理连接注册表备份为空");
+                        }
+                        else
                         {
-                            string errText = "";
-                            var tErr = System.Threading.Tasks.Task.Factory.StartNew(() => p.StandardError.ReadToEnd());
-                            bool exited = p.WaitForExit(10000);
-                            if (!exited)
+                            var psi = new ProcessStartInfo
                             {
-                                try { p.Kill(); } catch { }
-                                failures.Add("导入代理连接注册表超时");
-                            }
-                            else
+                                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\reg.exe"),
+                                Arguments = "import \"" + regBak + "\"",
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                RedirectStandardError = true
+                            };
+                            using (Process p = Process.Start(psi))
                             {
-                                try { if (tErr.Wait(2000) && !tErr.IsFaulted) errText = tErr.Result; } catch { }
-                                if (p.ExitCode != 0)
+                                string errText = "";
+                                var tErr = System.Threading.Tasks.Task.Factory.StartNew(() => p.StandardError.ReadToEnd());
+                                bool exited = p.WaitForExit(10000);
+                                if (!exited)
                                 {
-                                    failures.Add("导入代理连接注册表失败（退出码 " + p.ExitCode + "）");
-                                    AppLogger.Error("reg.exe import 失败（退出码 " + p.ExitCode + "）：" + (errText ?? "").Trim());
+                                    try { p.Kill(); } catch { }
+                                    failures.Add("导入代理连接注册表超时");
                                 }
                                 else
                                 {
-                                    restored.Add("代理连接注册表");
+                                    try { if (tErr.Wait(2000) && !tErr.IsFaulted) errText = tErr.Result; } catch { }
+                                    if (p.ExitCode != 0)
+                                    {
+                                        failures.Add("导入代理连接注册表失败（退出码 " + p.ExitCode + "）");
+                                        AppLogger.Error("reg.exe import 失败（退出码 " + p.ExitCode + "）：" + (errText ?? "").Trim());
+                                    }
+                                    else
+                                    {
+                                        restored.Add("代理连接注册表");
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                string rootBak = Path.Combine(chosen, "internet_settings_root.json");
-                if (File.Exists(rootBak))
-                {
-                    string rootErr;
-                    if (RestoreInternetSettingsRoot(rootBak, out rootErr))
+                    string rootBak = Path.Combine(chosen, "internet_settings_root.json");
+                    if (File.Exists(rootBak))
                     {
-                        restored.Add("系统代理根设置");
+                        string rootErr;
+                        if (RestoreInternetSettingsRoot(rootBak, out rootErr))
+                        {
+                            restored.Add("系统代理根设置");
+                        }
+                        else
+                        {
+                            failures.Add("系统代理根设置还原失败：" + rootErr);
+                        }
                     }
-                    else
+
+                    if (restored.Any(r => r.Contains("代理")))
                     {
-                        failures.Add("系统代理根设置还原失败：" + rootErr);
+                        InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                        InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
                     }
-                }
 
-                if (restored.Any(r => r.Contains("代理")))
-                {
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-                }
-
-                string cfgBak = Path.Combine(chosen, "config.json.bak");
-                if (File.Exists(cfgBak))
-                {
-                    try
+                    string cfgBak = Path.Combine(chosen, "config.json.bak");
+                    if (File.Exists(cfgBak))
                     {
-                        string cfgRaw = File.ReadAllText(cfgBak, Encoding.UTF8);
-                        var savedConfig = JsonHelper.Deserialize<YeLinkConfig>(cfgRaw);
-                        if (savedConfig == null) throw new InvalidDataException("配置备份为空。");
-                        ConfigStore.Replace(savedConfig);
-                        restored.Add("YeLink 配置");
+                        try
+                        {
+                            string cfgRaw = File.ReadAllText(cfgBak, Encoding.UTF8);
+                            var savedConfig = JsonHelper.Deserialize<YeLinkConfig>(cfgRaw);
+                            if (savedConfig == null) throw new InvalidDataException("配置备份为空。");
+                            ConfigStore.Replace(savedConfig);
+                            restored.Add("YeLink 配置");
+                        }
+                        catch (Exception ex)
+                        {
+                            failures.Add("YeLink 配置还原失败：" + ex.Message);
+                        }
                     }
-                    catch (Exception ex)
+
+                    if (restored.Count == 0)
                     {
-                        failures.Add("YeLink 配置还原失败：" + ex.Message);
+                        string failReason = failures.Count > 0 ? ("：" + string.Join("；", failures)) : "中没有可还原的文件。";
+                        throw new InvalidOperationException("备份目录 " + Path.GetFileName(chosen) + " 还原失败" + failReason);
                     }
-                }
 
-                if (restored.Count == 0)
-                {
-                    string failReason = failures.Count > 0 ? ("：" + string.Join("；", failures)) : "中没有可还原的文件。";
-                    throw new InvalidOperationException("备份目录 " + Path.GetFileName(chosen) + " 还原失败" + failReason);
+                    string failSuffix = failures.Count > 0 ? ("；部分项失败：" + string.Join("；", failures)) : "";
+                    string msg = "已从备份 " + Path.GetFileName(chosen) + " 还原：" + string.Join("、", restored) + failSuffix + "。（提示：备份不含 Windows 加密密码，还原后如无法拨号请补输一次密码）";
+                    if (failures.Count > 0) AppLogger.Warn(msg);
+                    else AppLogger.Info(msg);
+                    return msg;
                 }
-
-                string failSuffix = failures.Count > 0 ? ("；部分项失败：" + string.Join("；", failures)) : "";
-                string msg = "已从备份 " + Path.GetFileName(chosen) + " 还原：" + string.Join("、", restored) + failSuffix + "。（提示：备份不含 Windows 加密密码，还原后如无法拨号请补输一次密码）";
-                if (failures.Count > 0) AppLogger.Warn(msg);
-                else AppLogger.Info(msg);
-                return msg;
+                finally { InvalidateDiagnoseCache(); }
             }
         }
 
@@ -1448,85 +1557,89 @@ namespace YeLink
             allSucceeded = false;
             lock (ProxyWriteLock)
             {
-                string backupDir = CreateBackupFolder();
-                string bakErr;
-                if (!BackupProxyState(backupDir, out bakErr))
-                {
-                    throw new InvalidOperationException("重置代理前备份失败（已中止修改，系统代理未受影响）：" + bakErr);
-                }
-                backupDir = DeduplicateBackupFolderIfUnchanged(backupDir);
-
-                var failures = new List<string>();
-
-                // 1. 清空系统根代理配置并回读核验
                 try
                 {
-                    using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true))
+                    string backupDir = CreateBackupFolder();
+                    string bakErr;
+                    if (!BackupProxyState(backupDir, out bakErr))
                     {
-                        if (key == null)
+                        throw new InvalidOperationException("重置代理前备份失败（已中止修改，系统代理未受影响）：" + bakErr);
+                    }
+                    backupDir = DeduplicateBackupFolderIfUnchanged(backupDir);
+
+                    var failures = new List<string>();
+
+                    // 1. 清空系统根代理配置并回读核验
+                    try
+                    {
+                        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true))
                         {
-                            failures.Add("无法打开 Internet Settings 写入权限");
-                        }
-                        else
-                        {
-                            key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
-                            key.SetValue("AutoConfigURL", "", RegistryValueKind.String);
+                            if (key == null)
+                            {
+                                failures.Add("无法打开 Internet Settings 写入权限");
+                            }
+                            else
+                            {
+                                key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                                key.SetValue("AutoConfigURL", "", RegistryValueKind.String);
+                            }
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    failures.Add("写入系统代理根键失败（" + ex.Message + "）");
-                }
-
-                // 2. 重置默认网络（LAN）为直连
-                int lanErr;
-                if (!SetWinInetConnectionOptions(null, PROXY_TYPE_DIRECT, "", "<local>", "", out lanErr))
-                {
-                    failures.Add("重置默认网络直连失败（Win32 错误 " + lanErr + "）");
-                }
-
-                // 3. 重置目标宽带为直连
-                if (!string.IsNullOrWhiteSpace(connectionName))
-                {
-                    int pppoeErr;
-                    if (!SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out pppoeErr))
+                    catch (Exception ex)
                     {
-                        failures.Add("重置宽带「" + connectionName + "」直连失败（Win32 错误 " + pppoeErr + "）");
+                        failures.Add("写入系统代理根键失败（" + ex.Message + "）");
+                    }
+
+                    // 2. 重置默认网络（LAN）为直连
+                    int lanErr;
+                    if (!SetWinInetConnectionOptions(null, PROXY_TYPE_DIRECT, "", "<local>", "", out lanErr))
+                    {
+                        failures.Add("重置默认网络直连失败（Win32 错误 " + lanErr + "）");
+                    }
+
+                    // 3. 重置目标宽带为直连
+                    if (!string.IsNullOrWhiteSpace(connectionName))
+                    {
+                        int pppoeErr;
+                        if (!SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out pppoeErr))
+                        {
+                            failures.Add("重置宽带「" + connectionName + "」直连失败（Win32 错误 " + pppoeErr + "）");
+                        }
+                    }
+
+                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+
+                    // 4. 回读验证系统代理根键确实已关闭
+                    bool afterEn;
+                    string afterServer;
+                    string afterBypass;
+                    string afterPac;
+                    if (!ReadSystemProxyRoot(out afterEn, out afterServer, out afterBypass, out afterPac))
+                    {
+                        failures.Add("回读验证系统代理根键失败");
+                    }
+                    else if (afterEn || !string.IsNullOrEmpty(afterPac))
+                    {
+                        failures.Add("回读校验发现系统代理仍处于启用状态（可能被其他程序或策略立即覆写）");
+                    }
+
+                    if (failures.Count == 0)
+                    {
+                        allSucceeded = true;
+                        string summary = "已恢复本地直连并完成回读校验（完整代理备份：" + Path.GetFileName(backupDir) + "，可随时在「代理修护 → 回滚备份」一键恢复原代理）。";
+                        AppLogger.Info(summary);
+                        return summary;
+                    }
+                    else
+                    {
+                        allSucceeded = false;
+                        string summary = "恢复本地直连仅部分完成：" + string.Join("；", failures) + "（备份：" + Path.GetFileName(backupDir) + "）。";
+                        AppLogger.Warn(summary);
+                        return summary;
                     }
                 }
-
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-
-                // 4. 回读验证系统代理根键确实已关闭
-                bool afterEn;
-                string afterServer;
-                string afterBypass;
-                string afterPac;
-                if (!ReadSystemProxyRoot(out afterEn, out afterServer, out afterBypass, out afterPac))
-                {
-                    failures.Add("回读验证系统代理根键失败");
-                }
-                else if (afterEn || !string.IsNullOrEmpty(afterPac))
-                {
-                    failures.Add("回读校验发现系统代理仍处于启用状态（可能被其他程序或策略立即覆写）");
-                }
-
-                if (failures.Count == 0)
-                {
-                    allSucceeded = true;
-                    string summary = "已恢复本地直连并完成回读校验（完整代理备份：" + Path.GetFileName(backupDir) + "，可随时在「代理修护 → 回滚备份」一键恢复原代理）。";
-                    AppLogger.Info(summary);
-                    return summary;
-                }
-                else
-                {
-                    allSucceeded = false;
-                    string summary = "恢复本地直连仅部分完成：" + string.Join("；", failures) + "（备份：" + Path.GetFileName(backupDir) + "）。";
-                    AppLogger.Warn(summary);
-                    return summary;
-                }
+                finally { InvalidateDiagnoseCache(); }
             }
         }
 
@@ -1548,7 +1661,7 @@ namespace YeLink
 
             int elapsed;
             string status;
-            res.DirectOk = TryHttpProbe(directUrl, null, out elapsed, out status);
+            res.DirectOk = TryHttpProbe(directUrl, null, true, out elapsed, out status);
             res.DirectMs = elapsed;
             res.DirectNote = "系统默认路由（请求禁用代理） · " + status;
 
@@ -1587,7 +1700,7 @@ namespace YeLink
                 res.ProxyNote = "探测地址会绕过代理，未验证代理出口。";
                 return res;
             }
-            res.ProxyOk = TryHttpProbe(proxyUrl, explicitProxy, out elapsed, out status);
+            res.ProxyOk = TryHttpProbe(proxyUrl, explicitProxy, false, out elapsed, out status);
             res.ProxyMs = elapsed;
             res.ProxySyncWarning = !diag.IsSynced;
             res.ProxyNote = "显式 " + requestUrl.Scheme.ToUpperInvariant() + " 代理请求 · " + status +
@@ -1609,7 +1722,56 @@ namespace YeLink
                 : "探测 URL 对应的协议未配置代理，未验证代理出口。";
         }
 
-        private static bool TryHttpProbe(string url, IWebProxy proxy, out int elapsed, out string status)
+        private const int MaxProbeBodyChars = 512;
+
+        internal static bool EvaluateDirectProbeResponse(string url, int statusCode, string responseBody, out string note)
+        {
+            if (statusCode < 200 || statusCode >= 300)
+            {
+                note = "HTTP " + statusCode;
+                if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+                    note += "（可能存在校园网网页认证拦截）";
+                return false;
+            }
+
+            if (IsConnectTestUrl(url))
+            {
+                string body = responseBody ?? "";
+                if (body.Length > MaxProbeBodyChars) body = body.Substring(0, MaxProbeBodyChars);
+                if (!string.Equals(body.Trim(), "Microsoft Connect Test", StringComparison.OrdinalIgnoreCase))
+                {
+                    note = "返回非预期页面（可能被校园网认证页劫持）";
+                    return false;
+                }
+            }
+            note = "直连探测成功";
+            return true;
+        }
+
+        private static bool IsConnectTestUrl(string url)
+        {
+            Uri uri;
+            return Uri.TryCreate(url, UriKind.Absolute, out uri) &&
+                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+                (string.Equals(uri.Host, "www.msftconnecttest.com", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(uri.Host, "msftconnecttest.com", StringComparison.OrdinalIgnoreCase)) &&
+                string.Equals(uri.AbsolutePath, "/connecttest.txt", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ReadProbeBody(HttpWebResponse response)
+        {
+            using (Stream stream = response.GetResponseStream())
+            {
+                if (stream == null) return "";
+                using (var reader = new StreamReader(stream, Encoding.UTF8, true, MaxProbeBodyChars))
+                {
+                    var buffer = new char[MaxProbeBodyChars];
+                    return new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
+                }
+            }
+        }
+
+        private static bool TryHttpProbe(string url, IWebProxy proxy, bool direct, out int elapsed, out string status)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -1617,20 +1779,42 @@ namespace YeLink
                 var request = (HttpWebRequest)WebRequest.Create(url);
                 request.Proxy = proxy;
                 request.Timeout = 4500;
+                request.ReadWriteTimeout = 4500;
                 request.AllowAutoRedirect = false;
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    elapsed = (int)sw.ElapsedMilliseconds;
                     int code = (int)response.StatusCode;
-                    status = "HTTP " + code + " · " + elapsed + " ms";
-                    return code >= 200 && code < 300;
+                    bool success = code >= 200 && code < 300;
+                    if (direct)
+                    {
+                        string body = success && IsConnectTestUrl(url) ? ReadProbeBody(response) : null;
+                        success = EvaluateDirectProbeResponse(url, code, body, out status);
+                    }
+                    else status = "HTTP " + code;
+                    elapsed = (int)sw.ElapsedMilliseconds;
+                    status += " · " + elapsed + " ms";
+                    return success;
                 }
             }
             catch (WebException ex)
             {
-                if (ex.Response != null) ex.Response.Dispose();
                 elapsed = (int)sw.ElapsedMilliseconds;
-                status = "请求失败（" + ex.Status + "，" + elapsed + " ms）";
+                using (WebResponse response = ex.Response)
+                {
+                    var http = response as HttpWebResponse;
+                    if (direct && http != null)
+                    {
+                        EvaluateDirectProbeResponse(url, (int)http.StatusCode, null, out status);
+                        status += " · " + elapsed + " ms";
+                    }
+                    else status = "请求失败（" + ex.Status + "，" + elapsed + " ms）";
+                }
+                return false;
+            }
+            catch (IOException)
+            {
+                elapsed = (int)sw.ElapsedMilliseconds;
+                status = "读取探测响应失败（" + elapsed + " ms）";
                 return false;
             }
         }
