@@ -44,10 +44,10 @@ namespace YeLink
             _startHidden = startHidden;
 
             Text = "YeLink";
-            ClientSize = new Size(880, 620);
+            ClientSize = new Size(880, 640);
             MinimumSize = new Size(800, 560);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(246, 244, 239);
+            BackColor = Color.FromArgb(245, 245, 247);
             Icon = CreateAppIcon();
 
             SetupTrayIcon();
@@ -276,7 +276,7 @@ namespace YeLink
             _webView = new WebView2
             {
                 Dock = DockStyle.Fill,
-                DefaultBackgroundColor = Color.FromArgb(246, 244, 239)
+                DefaultBackgroundColor = Color.FromArgb(245, 245, 247)
             };
             Controls.Add(_webView);
 
@@ -909,7 +909,7 @@ namespace YeLink
         {
             try
             {
-                Color bg = isDark ? Color.FromArgb(17, 19, 22) : Color.FromArgb(246, 244, 239);
+                Color bg = isDark ? Color.FromArgb(13, 13, 15) : Color.FromArgb(245, 245, 247);
                 BackColor = bg;
                 if (_webView != null) _webView.DefaultBackgroundColor = bg;
                 if (IsHandleCreated)

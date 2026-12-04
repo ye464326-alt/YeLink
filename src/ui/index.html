@@ -8,23 +8,9 @@
 </head>
 <body>
   <div class="shell">
-    <!-- Unified Google-Style Compact Header -->
     <header class="topbar">
       <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 256 256" width="28" height="28" aria-hidden="true">
-          <defs>
-            <linearGradient id="bm-bg" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#05AD83"/>
-              <stop offset="100%" stop-color="#00664D"/>
-            </linearGradient>
-          </defs>
-          <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#bm-bg)"/>
-          <g fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round">
-            <path d="M 103 153 a 35 35 0 0 1 0 -50 l 22 -22 a 35 35 0 0 1 50 50 l -11 11"/>
-            <path d="M 153 103 a 35 35 0 0 1 0 50 l -22 22 a 35 35 0 0 1 -50 -50 l 11 -11"/>
-          </g>
-          <circle cx="128" cy="128" r="11" fill="#A7F3D0"/>
-        </svg>
+        <svg class="brand-mark" aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.4 11.6l3.2-3.2M7.7 13.9l-1 1a3.2 3.2 0 0 1-4.5-4.5l3.1-3.1a3.2 3.2 0 0 1 4.5 0m2.5-1.2 1-1a3.2 3.2 0 0 1 4.5 4.5l-3.1 3.1a3.2 3.2 0 0 1-4.5 0"/></svg>
         <span class="brand-name">YeLink</span>
         <span class="brand-ver num" id="brand-version">v1.7.0</span>
       </div>
@@ -33,17 +19,18 @@
         <button class="seg-btn active" data-tab="home" id="tab-home" role="tab" aria-selected="true" aria-controls="view-home" tabindex="0" type="button">主页</button>
         <button class="seg-btn" data-tab="proxy" id="tab-proxy" role="tab" aria-selected="false" aria-controls="view-proxy" tabindex="-1" type="button">
           代理修护
-          <span class="seg-dot" id="dot-tab-proxy"></span>
+          <span class="seg-dot" id="dot-tab-proxy" aria-hidden="true"></span>
         </button>
         <button class="seg-btn" data-tab="settings" id="tab-settings" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" type="button">设置</button>
       </nav>
 
       <div class="top-tools">
         <button class="tool-btn" id="btn-refresh" aria-label="刷新状态" type="button" title="刷新状态">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3"/><path d="M16.5 3.8v3.5H13"/></svg>
+          <svg aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3"/><path d="M16.5 3.8v3.5H13"/></svg>
         </button>
-        <button class="tool-btn" id="btn-theme" aria-label="切换浅色或深色" type="button" title="切换浅色 / 深色">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.5v1.6M10 15.9v1.6M2.5 10h1.6M15.9 10h1.6M4.8 4.8l1.1 1.1M14.1 14.1l1.1 1.1M15.2 4.8l-1.1 1.1M5.9 14.1l-1.1 1.1"/></svg>
+        <button class="tool-btn" id="btn-theme" aria-pressed="false" aria-label="切换浅色或深色" type="button" title="切换浅色 / 深色">
+          <svg class="theme-sun" aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3.3"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4.3 4.3l1.4 1.4m8.6 8.6 1.4 1.4m0-11.4-1.4 1.4m-8.6 8.6-1.4 1.4"/></svg>
+          <svg class="theme-moon" aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.9 12.4a7.2 7.2 0 0 1-9.3-9.3 7.2 7.2 0 1 0 9.3 9.3Z"/></svg>
         </button>
       </div>
     </header>
@@ -51,7 +38,7 @@
     <main class="stage">
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-      <!-- TAB 1: HOME (Material You Unified Signal Console) -->
+      <!-- Home -->
       <section class="view active" id="view-home" role="tabpanel" aria-labelledby="tab-home" tabindex="0">
         <div class="canvas-col">
           <!-- Auto-Hiding New-User 3-Step Onboarding Strip -->
@@ -59,15 +46,15 @@
             <span class="onboard-label">快速上手</span>
             <div class="onboard-steps">
               <button class="step-chip" id="step-1" type="button" data-step="ascii">1 宽带连接</button>
-              <span class="step-arrow">›</span>
+              <span class="step-arrow" aria-hidden="true">›</span>
               <button class="step-chip" id="step-2" type="button" data-step="cred">2 绑定凭据</button>
-              <span class="step-arrow">›</span>
+              <span class="step-arrow" aria-hidden="true">›</span>
               <button class="step-chip" id="step-3" type="button" data-step="boot">3 开机直连</button>
               <button class="onboard-dismiss" id="btn-dismiss-onboard" type="button" title="不再显示快速上手引导" aria-label="关闭快速上手引导">×</button>
             </div>
           </div>
 
-          <!-- Hero Tactile Signal Deck -->
+          <!-- Connection status and actions -->
           <div class="m3-hero">
             <div class="hero-top">
               <div class="hero-copy">
@@ -76,115 +63,98 @@
                   <span id="home-status-badge">检测中</span>
                 </div>
                 <h1 class="hero-title" id="home-headline">正在读取校园网链路…</h1>
-                <div class="hero-sub num" id="home-subline">—</div>
-                <div class="hero-meta num" id="home-session-stats" hidden></div>
-                <div class="hero-meta quiet-status" id="home-quiet-hours" hidden></div>
+                <div class="hero-telemetry">
+                  <span class="hero-sub num" id="home-subline">…</span>
+                  <span class="hero-meta num" id="home-session-stats" hidden></span>
+                  <span class="hero-meta" id="home-quiet-hours" hidden></span>
+                </div>
               </div>
               <div class="hero-actions">
                 <button class="g-tonal-btn hero-aux-btn" id="btn-launch-proxy" type="button" style="display:none;">启动代理并同步</button>
                 <button class="master-pill" id="btn-master-dial" type="button">
-                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 2.8v6.2"/><path d="M5.4 5.6a6.5 6.5 0 1 0 9.2 0"/></svg>
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M10 2.8v6.2"/><path d="M5.4 5.6a6.5 6.5 0 1 0 9.2 0"/></svg>
                   <span id="master-btn-text">立即拨号</span>
                 </button>
               </div>
             </div>
+          </div>
 
-            <!-- Signature Animated 3-Node Signal Cable -->
-            <div class="cable-track" aria-label="实时网络通路">
-              <div class="cable-node">
-                <span class="node-led" id="led-nic"></span>
-                <div class="node-info">
-                  <div class="node-name" id="node-nic-val">—</div>
-                  <div class="node-sub" id="node-nic-sub">物理网卡</div>
-                </div>
+          <!-- Live signal rail -->
+          <div class="cable-track" aria-label="实时网络通路">
+            <div class="cable-node">
+              <span class="node-led" id="led-nic"></span>
+              <div class="node-info">
+                <div class="node-name" id="node-nic-val">…</div>
+                <div class="node-sub" id="node-nic-sub">物理网卡</div>
               </div>
+            </div>
 
-              <div class="cable-span" id="span-1">
-                <svg viewBox="0 0 120 16" preserveAspectRatio="none" class="wire-svg">
-                  <line x1="0" y1="8" x2="120" y2="8" class="wire-bg" />
-                  <line x1="0" y1="8" x2="120" y2="8" class="wire-flow" />
-                </svg>
+            <div class="cable-span" id="span-1">
+              <svg viewBox="0 0 120 16" preserveAspectRatio="none" class="wire-svg" aria-hidden="true">
+                <line x1="0" y1="8" x2="120" y2="8" class="wire-bg" />
+                <line x1="0" y1="8" x2="120" y2="8" class="wire-flow" />
+              </svg>
+            </div>
+
+            <div class="cable-node">
+              <span class="node-led" id="led-pppoe"></span>
+              <div class="node-info">
+                <div class="node-name num" id="node-pppoe-val">…</div>
+                <div class="node-sub num" id="node-pppoe-sub">PPPoE 拨号</div>
               </div>
+            </div>
 
-              <div class="cable-node">
-                <span class="node-led" id="led-pppoe"></span>
-                <div class="node-info">
-                  <div class="node-name num" id="node-pppoe-val">—</div>
-                  <div class="node-sub num" id="node-pppoe-sub">PPPoE 拨号</div>
-                </div>
-              </div>
+            <div class="cable-span" id="span-2">
+              <svg viewBox="0 0 120 16" preserveAspectRatio="none" class="wire-svg" aria-hidden="true">
+                <line x1="0" y1="8" x2="120" y2="8" class="wire-bg" />
+                <line x1="0" y1="8" x2="120" y2="8" class="wire-flow" />
+              </svg>
+            </div>
 
-              <div class="cable-span" id="span-2">
-                <svg viewBox="0 0 120 16" preserveAspectRatio="none" class="wire-svg">
-                  <line x1="0" y1="8" x2="120" y2="8" class="wire-bg" />
-                  <line x1="0" y1="8" x2="120" y2="8" class="wire-flow" />
-                </svg>
-              </div>
-
-              <div class="cable-node">
-                <span class="node-led" id="led-proxy"></span>
-                <div class="node-info">
-                  <div class="node-name num" id="node-proxy-val">—</div>
-                  <div class="node-sub" id="node-proxy-sub">出口模式</div>
-                </div>
+            <div class="cable-node">
+              <span class="node-led" id="led-proxy"></span>
+              <div class="node-info">
+                <div class="node-name num" id="node-proxy-val">…</div>
+                <div class="node-sub" id="node-proxy-sub">出口模式</div>
               </div>
             </div>
           </div>
 
-          <!-- Unified Material 3 Home Action Cards -->
           <div class="home-grid">
-            <div class="m3-card">
-              <div class="m3-card-head">
-                <div class="m3-head-left">
-                  <span class="g-row-icon icon-sm">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M10 3v5M6.2 5.2a6 6 0 1 0 7.6 0"/></svg>
-                  </span>
-                  <span class="m3-card-title">开机直连</span>
+            <section class="home-row">
+              <div class="home-row-copy">
+                <h2 class="home-row-title">开机直连</h2>
+                <div class="home-credentials">
+                  <span class="foot-meta" id="home-cred-meta">…</span>
+                  <button class="text-btn" id="btn-home-cred-action" type="button">读取系统凭据</button>
+                </div>
+              </div>
+              <div class="home-row-controls">
+                <div class="mode-pair" role="radiogroup" aria-label="开机模式">
+                  <button class="mode-tile active" id="mode-oneshot" type="button" role="radio" aria-checked="true" data-mode="oneshot" title="不挂托盘 · 零常驻">拨完即退</button>
+                  <button class="mode-tile" id="mode-daemon" tabindex="-1" type="button" role="radio" aria-checked="false" data-mode="daemon" title="断线自动重连 · 后台守护">托盘守护</button>
                 </div>
                 <label class="mini-switch-wrap">
                   <span class="mini-lbl num" id="home-autostart-lbl">未开启</span>
-                  <input id="home-chk-autostart" aria-label="开机直连" type="checkbox" role="switch" class="g-switch g-switch-sm" />
+                  <input id="home-chk-autostart" aria-label="开机直连" type="checkbox" role="switch" class="g-switch" />
                 </label>
               </div>
+            </section>
 
-              <div class="mode-pair" role="radiogroup" aria-label="开机模式">
-                <button class="mode-tile active" id="mode-oneshot" type="button" role="radio" aria-checked="true" data-mode="oneshot">
-                  <div class="mode-name">拨完即退</div>
-                  <div class="mode-desc">不挂托盘 · 零常驻</div>
-                </button>
-                <button class="mode-tile" id="mode-daemon" tabindex="-1" type="button" role="radio" aria-checked="false" data-mode="daemon">
-                  <div class="mode-name">托盘守护</div>
-                  <div class="mode-desc">断线自动重连 · 后台守护</div>
-                </button>
-              </div>
-
-              <div class="m3-card-foot">
-                <span class="foot-meta" id="home-cred-meta">—</span>
-                <button class="text-btn" id="btn-home-cred-action" type="button">读取系统凭据</button>
-              </div>
-            </div>
-
-            <div class="m3-card">
-              <div class="m3-card-head">
-                <div class="m3-head-left">
-                  <span class="g-row-icon icon-sm">
-                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.8l6 2.5v4.5c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.3l6-2.5z"/><path d="M7.5 10.2l1.7 1.7 3.4-3.6"/></svg>
-                  </span>
-                  <span class="m3-card-title">联网出口</span>
+            <section class="home-row home-outlet">
+              <div class="home-row-copy">
+                <h2 class="home-row-title">联网出口</h2>
+                <div class="verdict-heading">
+                  <strong class="verdict-title" id="home-verdict-title">检测中…</strong>
+                  <span class="pill-tag" id="home-health-pill">…</span>
                 </div>
-                <span class="pill-tag" id="home-health-pill">—</span>
               </div>
-
-              <div class="verdict-well">
-                <div class="verdict-title" id="home-verdict-title">检测中…</div>
-                <div class="verdict-desc" id="home-verdict-desc">—</div>
+              <div class="home-row-controls">
+                <button class="text-btn" id="btn-goto-proxy" type="button">代理修护 ›</button>
+                <button class="g-outline-btn" id="btn-home-fix" type="button" title="查看出口探测并确认外连">测出口</button>
               </div>
-
-              <div class="m3-card-foot">
-                <button class="text-btn" id="btn-goto-proxy" type="button">代理修护 →</button>
-                <button class="g-filled-btn" id="btn-home-fix" type="button" title="查看出口探测并确认外连">测出口</button>
-              </div>
-            </div>
+              <div class="verdict-desc" id="home-verdict-desc">…</div>
+            </section>
           </div>
 
           <!-- Conditional Alert Strip -->
@@ -196,35 +166,35 @@
         </div>
       </section>
 
-      <!-- TAB 2: PROXY REPAIR (Unified Material 3 Style) -->
+      <!-- Proxy repair -->
       <section class="view" id="view-proxy" role="tabpanel" aria-labelledby="tab-proxy" tabindex="0">
         <div class="canvas-col">
           <!-- Symmetrical Dual-Meter Card -->
-          <div class="m3-card meter-card">
+          <div class="sheet meter-card">
             <div class="meter-side">
               <div class="meter-label">Windows 系统代理</div>
-              <div class="meter-val num" id="cmp-sys-server">—</div>
-              <div class="meter-meta" id="cmp-sys-meta">—</div>
+              <div class="meter-val num" id="cmp-sys-server">…</div>
+              <div class="meter-meta" id="cmp-sys-meta">…</div>
             </div>
 
             <div class="meter-bridge">
-              <span class="sync-badge" id="proxy-sync-badge">—</span>
+              <span class="sync-badge" id="proxy-sync-badge">…</span>
               <button class="g-filled-btn" id="btn-proxy-sync" type="button">同步到宽带</button>
             </div>
 
             <div class="meter-side meter-right">
               <div class="meter-label">宽带代理（<span id="cmp-conn-name">Broadband</span>）</div>
-              <div class="meter-val num" id="cmp-pppoe-server">—</div>
-              <div class="meter-meta" id="cmp-pppoe-meta">—</div>
+              <div class="meter-val num" id="cmp-pppoe-server">…</div>
+              <div class="meter-meta" id="cmp-pppoe-meta">…</div>
             </div>
           </div>
 
-          <!-- Clean Tool Pill Row -->
-          <div class="m3-pill-bar">
+          <!-- Migration and diagnosis -->
+          <div class="proxy-tools">
             <div class="migrate-inline" id="migrate-box">
               <span class="util-label">中文宽带迁移</span>
               <select id="sel-migrate-src" aria-label="迁移来源宽带" class="g-select g-select-sm"></select>
-              <span class="arrow-sep">→</span>
+              <span class="arrow-sep" aria-hidden="true">→</span>
               <input id="inp-migrate-dst" aria-label="迁移目标宽带名称" class="g-pill-input num" type="text" value="Broadband" />
               <button class="g-tonal-btn" id="btn-migrate" type="button">备份迁移</button>
             </div>
@@ -238,15 +208,15 @@
 
           <!-- Probe Strip -->
           <div class="probe-strip" id="probe-banner" style="display:none;">
-            <div class="probe-cell"><span class="node-led" id="probe-direct-dot"></span>默认路由：<strong class="num" id="probe-direct-val">—</strong></div>
-            <div class="probe-cell"><span class="node-led" id="probe-proxy-dot"></span>代理验证：<strong class="num" id="probe-proxy-val">—</strong></div>
-            <div class="probe-cell">IPv6：<strong class="num" id="probe-ipv6-val">—</strong></div>
+            <div class="probe-cell"><span class="node-led" id="probe-direct-dot"></span>默认路由：<strong class="num" id="probe-direct-val">…</strong></div>
+            <div class="probe-cell"><span class="node-led" id="probe-proxy-dot"></span>代理验证：<strong class="num" id="probe-proxy-val">…</strong></div>
+            <div class="probe-cell">IPv6：<strong class="num" id="probe-ipv6-val">…</strong></div>
           </div>
 
           <!-- Connections Registry Card -->
-          <div class="m3-card table-card">
-            <div class="m3-card-head">
-              <span class="m3-card-title">注册表 Connections 明细</span>
+          <div class="sheet table-card">
+            <div class="sheet-head">
+              <span class="sheet-title">注册表 Connections 明细</span>
               <div class="inline-tools">
                 <span class="foot-meta num" id="backup-status"></span>
                 <button class="g-tonal-btn" id="btn-create-backup" type="button">立即备份</button>
@@ -276,14 +246,14 @@
         </div>
       </section>
 
-      <!-- TAB 3: SETTINGS (Google Material 3 Clean Single-Column) -->
+      <!-- Settings -->
       <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
         <div class="g-settings">
           <div class="g-section-label">宽带与账号</div>
           <div class="g-card">
             <div class="g-row">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 11.5l3-3"/><path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.2 4.2L15.2 10.7"/><path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.2-4.2l1.5-1.5"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 11.5l3-3"/><path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.2 4.2L15.2 10.7"/><path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.2-4.2l1.5-1.5"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">宽带连接</div>
@@ -310,7 +280,7 @@
 
             <div class="g-row">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="3"/><path d="M4.5 16.5a5.5 5.5 0 0 1 11 0"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="7" r="3"/><path d="M4.5 16.5a5.5 5.5 0 0 1 11 0"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">登录凭据</div>
@@ -335,7 +305,7 @@
 
             <div class="g-row">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="14" height="11" rx="2"/><path d="M7 9.5h6M8.5 12.5h3"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="14" height="11" rx="2"/><path d="M7 9.5h6M8.5 12.5h3"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">绑定有线网卡</div>
@@ -352,7 +322,7 @@
           <div class="g-card">
             <label class="g-row g-row-clickable">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10a6 6 0 1 1-1.5-4"/><path d="M16 4v3.2h-3.2"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.5-4"/><path d="M16 4v3.2h-3.2"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">掉线自动重连</div>
@@ -361,6 +331,9 @@
               <input id="chk-autodial" type="checkbox" role="switch" class="g-switch" />
             </label>
             <label class="g-row g-row-clickable">
+              <div class="g-row-icon">
+                <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.9 12.4a7.2 7.2 0 0 1-9.3-9.3 7.2 7.2 0 1 0 9.3 9.3Z"/></svg>
+              </div>
               <div class="g-row-body">
                 <div class="g-row-title">夜间静默免打扰</div>
                 <div class="g-row-sub">宿舍夜间断网时段暂停自动重拨，避免反复 691 锁号</div>
@@ -381,7 +354,7 @@
 
             <label class="g-row g-row-clickable">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8a9.5 9.5 0 0 1 13 0"/><path d="M6.2 11a5.6 5.6 0 0 1 7.6 0"/><circle cx="10" cy="14.5" r="1.1" fill="currentColor"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8a9.5 9.5 0 0 1 13 0"/><path d="M6.2 11a5.6 5.6 0 0 1 7.6 0"/><path d="M10 14.5h.01"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">连 Wi-Fi 或热点时跳过拨号</div>
@@ -392,7 +365,7 @@
 
             <label class="g-row g-row-clickable">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h10M12 4l3 3-3 3M15 13H5M8 10l-3 3 3 3"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h10M12 4l3 3-3 3M15 13H5M8 10l-3 3 3 3"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">宽带代理同步（可选）</div>
@@ -403,7 +376,7 @@
 
             <label class="g-row g-row-clickable">
               <div class="g-row-icon">
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3l6.5 3.2v4.3c0 3.5-2.6 6-6.5 7-3.9-1-6.5-3.5-6.5-7V6.2L10 3z"/><path d="M10 7.5v3.2M10 13.3h.01"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3l6.5 3.2v4.3c0 3.5-2.6 6-6.5 7-3.9-1-6.5-3.5-6.5-7V6.2L10 3z"/><path d="M10 7.5v3.2M10 13.3h.01"/></svg>
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">死代理自动恢复直连（可选）</div>
@@ -416,15 +389,19 @@
           <details class="g-advanced">
             <summary class="g-adv-summary">
               <div class="g-adv-left">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.5"/><path d="M10 3v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5 5l1.3 1.3M13.7 13.7L15 15M15 5l-1.3 1.3M6.3 13.7L5 15"/></svg>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="2.5"/><path d="M10 3v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5 5l1.3 1.3M13.7 13.7L15 15M15 5l-1.3 1.3M6.3 13.7L5 15"/></svg>
                 <span>高级工具与运行日志</span>
               </div>
               <span class="foot-meta num" id="log-count">0 条日志</span>
+              <svg class="disclosure" aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m8 5 5 5-5 5"/></svg>
             </summary>
 
             <div class="g-adv-body">
               <div class="g-card">
                 <div class="g-row">
+                  <div class="g-row-icon">
+                    <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="10" rx="1.5"/><path d="M10 14v3m-3 0h6"/></svg>
+                  </div>
                   <div class="g-row-body">
                     <div class="g-row-title">免常驻桌面快捷方式</div>
                     <div class="g-row-sub">桌面生成「YeLink 同步代理」图标，双击静默同步后自动退出</div>
@@ -433,6 +410,9 @@
                 </div>
 
                 <div class="g-row">
+                  <div class="g-row-icon">
+                    <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M3 8h14m-9 5 2 1.5 2-1.5"/></svg>
+                  </div>
                   <div class="g-row-body">
                     <div class="g-row-title">关联代理客户端（一键启动并同步）</div>
                     <div class="g-row-sub" id="proxy-client-sub">未关联（选定后主页会出现一键联启按钮）</div>
@@ -444,6 +424,9 @@
                 </div>
 
                 <div class="g-row">
+                  <div class="g-row-icon">
+                    <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l2.5 1.5"/></svg>
+                  </div>
                   <div class="g-row-body">
                     <div class="g-row-title">开机启动延迟</div>
                     <div class="g-row-sub">登录后等待有线网卡初始化的秒数</div>
@@ -455,6 +438,9 @@
                 </div>
 
                 <label class="g-row g-row-clickable">
+                  <div class="g-row-icon">
+                    <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h4l1.5 2h3l1.5-2h4M3 11l2-6h10l2 6v4.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/></svg>
+                  </div>
                   <div class="g-row-body">
                     <div class="g-row-title">关闭窗口时缩进托盘</div>
                     <div class="g-row-sub">开启后点右上角 × 缩进右下角托盘继续守护；关闭则直接彻底退出</div>

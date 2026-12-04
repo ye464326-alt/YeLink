@@ -147,7 +147,9 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme === "dark" ? "dark" : "light");
+    const dark = theme === "dark";
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    $("btn-theme").setAttribute("aria-pressed", String(dark));
   }
 
   function setPasswordVisible(visible) {
@@ -343,7 +345,7 @@
     $("span-1").className = "cable-span " + (upPhys && ras.connected ? "ok" : upPhys ? "warn" : "error");
     $("span-2").className = "cable-span " + (!ras.connected ? "error" : deadProxy ? "error" : thirdOk ? "ok" : "warn");
 
-    // Left Card: Boot mode
+    // Boot mode
     if (!isControlLocked("mode-oneshot") && !isControlLocked("mode-daemon")) renderBootMode(cfg.bootMode);
     setCheckedSafe("home-chk-autostart", !!s.autostartInstalled);
     $("home-autostart-lbl").textContent = s.autostartInstalled
@@ -375,7 +377,7 @@
       credBtn.dataset.action = "openCredEditor";
     }
 
-    // Right Card: Network Route & Health Verdict
+    // Network route and health verdict
     const hPill = $("home-health-pill");
     const fixBtn = $("btn-home-fix");
     if (deadProxy) {
@@ -425,6 +427,9 @@
     }
 
     fixBtn.title = fixBtn.dataset.action === "probeFromHome" ? "查看出口探测并确认外连" : "";
+
+    const verdict = $("home-verdict-desc");
+    verdict.title = verdict.textContent;
 
     // Conditional Alert Strip（按风险优先级展示）
     if (s.credentialVaultCorrupted) {
