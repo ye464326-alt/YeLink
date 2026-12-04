@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YeLink</title>
-  <link rel="stylesheet" href="styles.css?v=1.6.1" />
+  <link rel="stylesheet" href="styles.css?v=1.6.2" />
 </head>
 <body>
   <div class="shell">
@@ -26,7 +26,7 @@
           <circle cx="128" cy="128" r="11" fill="#A7F3D0"/>
         </svg>
         <span class="brand-name">YeLink</span>
-        <span class="brand-ver num" id="brand-version">v1.6.1</span>
+        <span class="brand-ver num" id="brand-version">v1.6.2</span>
       </div>
 
       <nav class="seg-nav" aria-label="功能分区">
@@ -236,8 +236,8 @@
 
           <!-- Probe Strip -->
           <div class="probe-strip" id="probe-banner" style="display:none;">
-            <div class="probe-cell"><span class="node-led" id="probe-direct-dot"></span>直连：<strong class="num" id="probe-direct-val">—</strong></div>
-            <div class="probe-cell"><span class="node-led" id="probe-proxy-dot"></span>代理：<strong class="num" id="probe-proxy-val">—</strong></div>
+            <div class="probe-cell"><span class="node-led" id="probe-direct-dot"></span>默认路由：<strong class="num" id="probe-direct-val">—</strong></div>
+            <div class="probe-cell"><span class="node-led" id="probe-proxy-dot"></span>代理验证：<strong class="num" id="probe-proxy-val">—</strong></div>
             <div class="probe-cell">IPv6：<strong class="num" id="probe-ipv6-val">—</strong></div>
           </div>
 
@@ -380,7 +380,7 @@
               </div>
               <div class="g-row-body">
                 <div class="g-row-title">死代理自动恢复直连（可选）</div>
-                <div class="g-row-sub">默认关闭 · 开启后连续 15 秒端口未监听才切回直连，并完整备份原设置可一键还原</div>
+                <div class="g-row-sub">默认关闭 · 连续确认当前宽带的代理路径全部失效时，先备份，再将该宽带切回直连</div>
               </div>
               <input id="chk-auto-rescue" type="checkbox" class="g-switch" />
             </label>
@@ -451,6 +451,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=1.6.1"></script>
+  <script src="app.js?v=1.6.2"></script>
 </body>
 </html>

@@ -12,7 +12,7 @@ namespace YeLink
     public static class AppMeta
     {
         public const string AppName = "YeLink";
-        public const string Version = "1.6.1";
+        public const string Version = "1.6.2";
         public const string TaskName = "YeLink-AutoDial";
         public const string SingleInstanceMutex = "Local\\YeLink_App_Mutex_v1";
         public const string IoBusyMutex = "Local\\YeLink_IoBusy_Mutex_v1";
@@ -265,6 +265,8 @@ namespace YeLink
             }
         }
 
+        internal static string BackupPath(string targetPath) { return targetPath + ".bak"; }
+
         public static void AtomicWriteAllText(string targetPath, string content, Encoding encoding, Action<string> prepareTempFile = null)
         {
             if (string.IsNullOrWhiteSpace(targetPath))
@@ -277,7 +279,7 @@ namespace YeLink
             }
 
             string tmpPath = targetPath + ".tmp." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N");
-            string bakPath = targetPath + ".bak";
+            string bakPath = BackupPath(targetPath);
 
             RunWithIoLock(delegate
             {
@@ -338,62 +340,88 @@ namespace YeLink
 
     public static class ConfigStore
     {
-        private static readonly object SyncLock = new object();
+        private static T WithLock<T>(string path, Func<string, T> action)
+        {
+            string target = Path.GetFullPath(path ?? AppMeta.ConfigPath);
+            byte[] key;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                key = sha.ComputeHash(Encoding.UTF8.GetBytes(target.ToUpperInvariant()));
+            string mutex = @"Local\YeLink_Config_" + BitConverter.ToString(key).Replace("-", "");
+            T result = default(T);
+            if (!FileSafe.TryRunWithNamedMutex(mutex, 5000, () => result = action(target)))
+                throw new IOException("配置正在被其他 YeLink 进程更新，请稍后重试。");
+            return result;
+        }
 
         public static YeLinkConfig Load(string path = null)
         {
-            string target = path ?? AppMeta.ConfigPath;
-            lock (SyncLock)
+            return WithLock(path, target => ReadLocked(target, true));
+        }
+
+        internal static YeLinkConfig ReadForBackup()
+        {
+            return WithLock(null, target => ReadLocked(target, false));
+        }
+
+        public static YeLinkConfig Update(Action<YeLinkConfig> change, string path = null)
+        {
+            return UpdateIf(cfg => { change(cfg); return true; }, path);
+        }
+
+        public static YeLinkConfig UpdateIf(Func<YeLinkConfig, bool> change, string path = null)
+        {
+            return WithLock(path, target =>
             {
-                if (!File.Exists(target))
+                var cfg = ReadLocked(target, false);
+                if (change(cfg)) WriteLocked(target, cfg);
+                return cfg;
+            });
+        }
+
+        // Reset and restore deliberately replace all settings under the same lock.
+        public static YeLinkConfig Replace(YeLinkConfig replacement, string path = null)
+        {
+            return WithLock(path, target =>
+            {
+                try { ReadLocked(target, false); } catch (IOException) { /* Explicit replacement can recover an invalid file. */ }
+                var next = replacement.Clone();
+                WriteLocked(target, next);
+                return next;
+            });
+        }
+
+        private static YeLinkConfig ReadLocked(string target, bool safeFallback)
+        {
+            if (!File.Exists(target)) return YeLinkConfig.CreateDefault();
+            try
+            {
+                var cfg = JsonHelper.Deserialize<YeLinkConfig>(File.ReadAllText(target, Encoding.UTF8));
+                if (cfg == null) throw new InvalidDataException("配置文件为空。");
+                if (cfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
                 {
-                    return YeLinkConfig.CreateDefault();
-                }
-                try
-                {
-                    string json = File.ReadAllText(target, Encoding.UTF8);
-                    YeLinkConfig cfg = JsonHelper.Deserialize<YeLinkConfig>(json);
-                    if (cfg == null) cfg = YeLinkConfig.CreateDefault();
-                    bool migrated = false;
-                    int oldVersion = cfg.ConfigVersion;
-                    if (cfg.ConfigVersion < YeLinkConfig.CurrentConfigVersion)
+                    cfg.ConfigVersion = YeLinkConfig.CurrentConfigVersion;
+                    if (safeFallback)
                     {
-                        // P1-3：版本迁移仅升级数据版本字段，绝不静默篡改用户已设置的功能开关（ProxySyncEnabled / AutoRescueDeadProxy）
-                        cfg.ConfigVersion = YeLinkConfig.CurrentConfigVersion;
-                        migrated = true;
+                        try { WriteLocked(target, cfg); }
+                        catch (IOException ex) { AppLogger.Warn("配置升级暂未写回：" + ex.GetType().Name); }
+                        catch (UnauthorizedAccessException ex) { AppLogger.Warn("配置升级暂未写回：" + ex.GetType().Name); }
                     }
-                    cfg.Normalize();
-                    if (migrated)
-                    {
-                        try
-                        {
-                            FileSafe.AtomicWriteAllText(target, JsonHelper.Serialize(cfg), new UTF8Encoding(false));
-                            AppLogger.Info("配置文件版本已从 v" + oldVersion + " 升级至 v" + YeLinkConfig.CurrentConfigVersion + "（仅更新版本号，未改动任何功能开关）。");
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.Warn("写回迁移后的配置文件失败：" + ex.Message);
-                        }
-                    }
-                    return cfg;
                 }
-                catch (Exception ex)
-                {
-                    AppLogger.Error("读取配置文件失败（" + target + "），已回退内存默认配置（未覆盖原文件）：" + ex.Message);
-                    return YeLinkConfig.CreateDefault();
-                }
+                cfg.Normalize();
+                return cfg;
+            }
+            catch (Exception ex)
+            {
+                if (!safeFallback) throw new IOException("无法读取现有配置，已停止写入。", ex);
+                AppLogger.Warn("读取配置失败，暂用内存默认配置：" + ex.Message);
+                return YeLinkConfig.CreateDefault();
             }
         }
 
-        public static void Save(YeLinkConfig config, string path = null)
+        private static void WriteLocked(string target, YeLinkConfig cfg)
         {
-            string target = path ?? AppMeta.ConfigPath;
-            config.Normalize();
-            lock (SyncLock)
-            {
-                string json = JsonHelper.Serialize(config);
-                FileSafe.AtomicWriteAllText(target, json, new UTF8Encoding(false));
-            }
+            cfg.Normalize();
+            FileSafe.AtomicWriteAllText(target, JsonHelper.Serialize(cfg), new UTF8Encoding(false));
         }
     }
 
@@ -470,6 +498,9 @@ namespace YeLink
         [DataMember(Name = "systemAutoConfigUrl")] public string SystemAutoConfigUrl { get; set; }
         [DataMember(Name = "hasEffectiveSystemProxy")] public bool HasEffectiveSystemProxy { get; set; }
         [DataMember(Name = "proxyPortListening")] public bool ProxyPortListening { get; set; }
+        [DataMember(Name = "proxyAllRoutesFailed")] public bool ProxyAllRoutesFailed { get; set; }
+        [DataMember(Name = "proxySomeRoutesFailed")] public bool ProxySomeRoutesFailed { get; set; }
+        internal ProxyRepairService.ProxyOptions SystemOptions { get; set; }
         [DataMember(Name = "pppoeEntryExists")] public bool PppoeEntryExists { get; set; }
         [DataMember(Name = "pppoeProxyEnabled")] public bool PppoeProxyEnabled { get; set; }
         [DataMember(Name = "pppoeProxyServer")] public string PppoeProxyServer { get; set; }

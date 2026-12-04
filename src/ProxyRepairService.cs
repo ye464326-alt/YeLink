@@ -39,6 +39,7 @@ namespace YeLink
         private const int INTERNET_OPTION_PER_CONNECTION_OPTION = 75;
 
         private const int INTERNET_PER_CONN_FLAGS = 1;
+        private const int INTERNET_PER_CONN_FLAGS_UI = 10;
         private const int INTERNET_PER_CONN_PROXY_SERVER = 2;
         private const int INTERNET_PER_CONN_PROXY_BYPASS = 3;
         private const int INTERNET_PER_CONN_AUTOCONFIG_URL = 4;
@@ -46,6 +47,7 @@ namespace YeLink
         private const int PROXY_TYPE_DIRECT = 0x00000001;
         private const int PROXY_TYPE_PROXY = 0x00000002;
         private const int PROXY_TYPE_AUTO_PROXY_URL = 0x00000004;
+        internal const int PROXY_TYPE_AUTO_DETECT = 0x00000008;
 
         [StructLayout(LayoutKind.Explicit)]
         private struct INTERNET_PER_CONN_OPTION_VALUE
@@ -77,6 +79,36 @@ namespace YeLink
             int dwOption,
             IntPtr lpBuffer,
             int dwBufferLength);
+
+        [DllImport("wininet.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool InternetQueryOptionW(IntPtr internet, int option, IntPtr buffer, ref int size);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalFree(IntPtr memory);
+
+        internal sealed class ProxyOptions
+        {
+            public int Flags;
+            public string Server;
+            public string Bypass;
+            public string Pac;
+
+            public bool SameAs(ProxyOptions other)
+            {
+                return other != null && Flags == other.Flags &&
+                    string.Equals(Server ?? "", other.Server ?? "", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Bypass ?? "", other.Bypass ?? "", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Pac ?? "", other.Pac ?? "", StringComparison.Ordinal);
+            }
+        }
+
+        internal sealed class ProxyHealth
+        {
+            public readonly Dictionary<string, bool?> Routes = new Dictionary<string, bool?>(StringComparer.OrdinalIgnoreCase);
+            public bool AnyListening { get { return Routes.Values.Any(v => v == true); } }
+            public bool AllFailed { get { return Routes.Count > 0 && Routes.Values.All(v => v == false); } }
+            public bool HasFailure { get { return Routes.Values.Any(v => v == false); } }
+        }
 
         private static readonly HashSet<string> BuiltinConnectionValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -133,7 +165,7 @@ namespace YeLink
             {
                 Name = name,
                 Flags = flags,
-                ProxyEnabled = (flags & PROXY_TYPE_PROXY) != 0 || (flags & PROXY_TYPE_AUTO_PROXY_URL) != 0,
+                ProxyEnabled = (flags & (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT)) != 0,
                 ProxyServer = proxy,
                 PacUrl = pac,
                 IsMojibake = isMojibake,
@@ -177,7 +209,7 @@ namespace YeLink
         {
             sysEnabled = false;
             sysServer = "";
-            sysBypass = "<local>";
+            sysBypass = "";
             sysPac = "";
             try
             {
@@ -225,11 +257,11 @@ namespace YeLink
 
         public static ProxyDiagnosticInfo Diagnose(string targetConnectionName, List<PhonebookEntryInfo> preloadedEntries = null)
         {
-            bool sysEnabled;
-            string sysServer;
-            string sysBypass;
-            string sysPac;
-            ReadSystemProxyRoot(out sysEnabled, out sysServer, out sysBypass, out sysPac);
+            ProxyOptions system;
+            bool readSystem = TryReadSystemOptions(out system);
+            bool sysEnabled = readSystem && (system.Flags & PROXY_TYPE_PROXY) != 0;
+            string sysServer = readSystem ? system.Server : "";
+            string sysPac = readSystem ? system.Pac : "";
 
             bool pbkReadFailed = false;
             var pbkList = preloadedEntries ?? RasEngine.ListPhonebookEntries(out pbkReadFailed);
@@ -264,61 +296,16 @@ namespace YeLink
                     string.Equals(e.Name, targetConnectionName, StringComparison.OrdinalIgnoreCase));
             }
 
-            bool sysHasAnyProxy = (sysEnabled && !string.IsNullOrEmpty(sysServer)) || !string.IsNullOrEmpty(sysPac);
-            bool isSynced;
-            string syncDetail;
-
-            if (!sysHasAnyProxy)
-            {
-                if (pppoe == null || !pppoe.ProxyEnabled)
-                {
-                    isSynced = true;
-                    syncDetail = "系统未开代理，宽带连接为直连（一致）。";
-                }
-                else
-                {
-                    isSynced = false;
-                    syncDetail = "系统代理已关闭，但宽带连接仍残留旧代理（" + (string.IsNullOrEmpty(pppoe.ProxyServer) ? pppoe.PacUrl : pppoe.ProxyServer) + "）。";
-                }
-            }
-            else
-            {
-                if (pppoe == null)
-                {
-                    isSynced = false;
-                    syncDetail = "系统代理已开（" + (string.IsNullOrEmpty(sysServer) ? sysPac : sysServer) + "），但宽带连接尚未同步。";
-                }
-                else if (!pppoe.ProxyEnabled)
-                {
-                    isSynced = false;
-                    syncDetail = "系统代理已开，但宽带连接仍是直连（flags=" + pppoe.Flags + "），浏览器走宽带时会失效。";
-                }
-                else if (sysEnabled && !string.IsNullOrEmpty(sysServer) && !string.Equals(pppoe.ProxyServer ?? "", sysServer, StringComparison.OrdinalIgnoreCase))
-                {
-                    isSynced = false;
-                    syncDetail = "端口不一致：系统=" + sysServer + "，宽带=" + pppoe.ProxyServer + "。";
-                }
-                else if (!string.IsNullOrEmpty(sysPac) && !string.Equals(pppoe.PacUrl ?? "", sysPac, StringComparison.OrdinalIgnoreCase))
-                {
-                    isSynced = false;
-                    syncDetail = "PAC 地址不一致：系统=" + sysPac + "，宽带=" + (string.IsNullOrEmpty(pppoe.PacUrl) ? "空" : pppoe.PacUrl) + "。";
-                }
-                else
-                {
-                    isSynced = true;
-                    syncDetail = "已同步（" + (string.IsNullOrEmpty(pppoe.ProxyServer) ? pppoe.PacUrl : pppoe.ProxyServer) + "）。";
-                }
-            }
-
-            bool portListening = false;
-            if (sysEnabled && !string.IsNullOrEmpty(sysServer))
-            {
-                portListening = CheckProxyPortListening(sysServer);
-            }
-            else if (!string.IsNullOrEmpty(sysPac))
-            {
-                portListening = CheckPacEndpointListening(sysPac);
-            }
+            var health = readSystem ? EvaluateProxyHealth(system, CheckProxyEndpointListening, CheckPacEndpointListening) : new ProxyHealth();
+            bool sysHasAnyProxy = readSystem && HasProxy(system.Flags);
+            ProxyOptions target = null;
+            bool targetRead = pppoe != null && TryReadConnectionOptions(targetConnectionName, out target);
+            bool isSynced = readSystem && (targetRead
+                ? system.SameAs(target)
+                : pppoe == null && !sysHasAnyProxy);
+            string syncDetail = !readSystem ? "无法读取系统代理配置。" :
+                isSynced ? "系统与宽带代理设置一致。" :
+                targetRead ? "宽带代理模式或参数与系统配置不同。" : "尚未读取到目标宽带代理设置。";
 
             string latestBackup = GetLatestBackupTimestamp(false);
             string latestPbkBackup = GetLatestBackupTimestamp(true);
@@ -329,7 +316,10 @@ namespace YeLink
                 SystemProxyServer = sysServer,
                 SystemAutoConfigUrl = sysPac,
                 HasEffectiveSystemProxy = sysHasAnyProxy,
-                ProxyPortListening = portListening,
+                ProxyPortListening = health.AnyListening,
+                ProxyAllRoutesFailed = health.AllFailed,
+                ProxySomeRoutesFailed = health.HasFailure,
+                SystemOptions = system,
                 PppoeEntryExists = pppoe != null,
                 PppoeProxyEnabled = pppoe != null && pppoe.ProxyEnabled,
                 PppoeProxyServer = pppoe != null ? pppoe.ProxyServer : "",
@@ -349,76 +339,63 @@ namespace YeLink
 
         public static bool IsProxyServerAlive(string proxyServer)
         {
-            return CheckProxyPortListening(proxyServer);
+            var endpoints = ParseProxyEndpoints(proxyServer);
+            return endpoints.Count > 0 && endpoints.Values.Any(CheckProxyEndpointListening);
         }
 
-        private static bool CheckPacEndpointListening(string pacUrl)
+        private static bool HasProxy(int flags)
         {
-            if (string.IsNullOrWhiteSpace(pacUrl)) return false;
-            try
-            {
-                Uri uri;
-                if (!Uri.TryCreate(pacUrl.Trim(), UriKind.Absolute, out uri)) return false;
-                // 仅对本机回环 PAC 端口做存活探测，外网托管 PAC 不误判为死代理
-                if (!uri.IsLoopback) return true;
-                int port = uri.Port;
-                if (port <= 0) port = string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80;
-                return ProbeTcpEndpoint(uri.Host, port, 500);
-            }
-            catch
-            {
-                return false;
-            }
+            return (flags & (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT)) != 0;
         }
 
-        private static bool CheckProxyPortListening(string proxyServer)
+        internal static Dictionary<string, string> ParseProxyEndpoints(string value)
         {
-            if (string.IsNullOrWhiteSpace(proxyServer)) return false;
-            try
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string part in (value ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                string target = proxyServer.Trim();
-                if (target.Contains("="))
-                {
-                    string[] parts = target.Split(';');
-                    // 优先挑选 http= 或第一个有效分段
-                    string picked = parts.FirstOrDefault(p => p.Trim().StartsWith("http=", StringComparison.OrdinalIgnoreCase)) ?? parts[0];
-                    int eq = picked.IndexOf('=');
-                    target = eq >= 0 ? picked.Substring(eq + 1).Trim() : picked.Trim();
-                }
-                if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(7);
-                else if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
-                else if (target.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(9);
-                else if (target.StartsWith("socks://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
-
-                int slash = target.IndexOf('/');
-                if (slash > 0) target = target.Substring(0, slash);
-
-                string host;
-                int port;
-                if (target.StartsWith("["))
-                {
-                    // IPv6 bracket format, e.g. [::1]:7890
-                    int closeBracket = target.IndexOf(']');
-                    if (closeBracket <= 1 || closeBracket + 2 > target.Length || target[closeBracket + 1] != ':')
-                        return false;
-                    host = target.Substring(1, closeBracket - 1);
-                    if (!int.TryParse(target.Substring(closeBracket + 2), out port)) return false;
-                }
-                else
-                {
-                    int colon = target.LastIndexOf(':');
-                    if (colon <= 0) return false;
-                    host = target.Substring(0, colon).Trim();
-                    if (!int.TryParse(target.Substring(colon + 1), out port)) return false;
-                }
-
-                if (port <= 0 || port > 65535) return false;
-                return ProbeTcpEndpoint(host, port, 500);
+                int separator = part.IndexOf('=');
+                string protocol = separator < 0 ? "*" : part.Substring(0, separator).Trim();
+                string endpoint = part.Substring(separator + 1).Trim();
+                if (protocol.Length != 0 && endpoint.Length != 0)
+                    result[protocol] = endpoint;
             }
-            catch
+            return result;
+        }
+
+        internal static ProxyHealth EvaluateProxyHealth(ProxyOptions options, Func<string, bool> probe, Func<string, bool?> probePac)
+        {
+            var health = new ProxyHealth();
+            if ((options.Flags & PROXY_TYPE_PROXY) != 0)
             {
+                var endpoints = ParseProxyEndpoints(options.Server);
+                foreach (var endpoint in endpoints)
+                    health.Routes[endpoint.Key] = probe(endpoint.Value);
+                if (endpoints.Count == 0) health.Routes["代理"] = null;
+            }
+            if ((options.Flags & PROXY_TYPE_AUTO_PROXY_URL) != 0)
+                health.Routes["PAC"] = probePac(options.Pac);
+            if ((options.Flags & PROXY_TYPE_AUTO_DETECT) != 0)
+                health.Routes["自动检测"] = null;
+            return health;
+        }
+
+        private static bool? CheckPacEndpointListening(string pacUrl)
+        {
+            Uri url;
+            if (!Uri.TryCreate(pacUrl, UriKind.Absolute, out url) || !url.IsLoopback || url.IsFile || url.Port <= 0)
+                return null;
+            return ProbeTcpEndpoint(url.Host, url.Port, 500);
+        }
+
+        private static bool CheckProxyEndpointListening(string endpoint)
+        {
+            Uri url;
+            string uriText = endpoint.Contains("://") ? endpoint : "http://" + endpoint;
+            if (!Uri.TryCreate(uriText, UriKind.Absolute, out url) || string.IsNullOrWhiteSpace(url.Host))
                 return false;
-            }
+            int port = url.Port;
+            if (port <= 0 && url.Scheme.StartsWith("socks", StringComparison.OrdinalIgnoreCase)) port = 1080;
+            return port > 0 && port <= 65535 && ProbeTcpEndpoint(url.Host, port, 500);
         }
 
         private static bool ProbeTcpEndpoint(string host, int port, int timeoutMs)
@@ -459,6 +436,85 @@ namespace YeLink
             return false;
         }
 
+        private static bool TryReadSystemOptions(out ProxyOptions profile)
+        {
+            profile = null;
+            bool enabled;
+            string server, bypass, pac;
+            ProxyOptions native;
+            if (!ReadSystemProxyRoot(out enabled, out server, out bypass, out pac) ||
+                !TryReadConnectionOptions(null, out native)) return false;
+            int flags = PROXY_TYPE_DIRECT | (native.Flags & PROXY_TYPE_AUTO_DETECT);
+            if (enabled) flags |= PROXY_TYPE_PROXY;
+            if (!string.IsNullOrEmpty(pac)) flags |= PROXY_TYPE_AUTO_PROXY_URL;
+            profile = new ProxyOptions
+            {
+                Flags = flags,
+                Server = enabled ? server : "",
+                Bypass = enabled ? bypass : "",
+                Pac = pac
+            };
+            return true;
+        }
+
+        private static bool TryReadConnectionOptions(string name, out ProxyOptions result)
+        {
+            return ReadConnectionOptions(name, INTERNET_PER_CONN_FLAGS_UI, out result) ||
+                ReadConnectionOptions(name, INTERNET_PER_CONN_FLAGS, out result);
+        }
+
+        private static bool ReadConnectionOptions(string name, int flagsOption, out ProxyOptions result)
+        {
+            result = null;
+            int[] options = { flagsOption, INTERNET_PER_CONN_PROXY_SERVER, INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_AUTOCONFIG_URL };
+            int stride = Marshal.SizeOf(typeof(INTERNET_PER_CONN_OPTION));
+            int size = Marshal.SizeOf(typeof(INTERNET_PER_CONN_OPTION_LIST));
+            IntPtr array = IntPtr.Zero, buffer = IntPtr.Zero, connection = IntPtr.Zero;
+            int initialized = 0;
+            try
+            {
+                array = Marshal.AllocHGlobal(stride * options.Length);
+                for (; initialized < options.Length; initialized++)
+                    Marshal.StructureToPtr(new INTERNET_PER_CONN_OPTION { dwOption = options[initialized] }, IntPtr.Add(array, initialized * stride), false);
+                connection = string.IsNullOrEmpty(name) ? IntPtr.Zero : Marshal.StringToHGlobalUni(name);
+                var list = new INTERNET_PER_CONN_OPTION_LIST
+                {
+                    dwSize = size, pszConnection = connection, dwOptionCount = options.Length, pOptions = array
+                };
+                buffer = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(list, buffer, false);
+                if (!InternetQueryOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, buffer, ref size))
+                    return false;
+                result = new ProxyOptions
+                {
+                    Flags = ReadOption(array, 0, stride).Value.dwValue,
+                    Server = Marshal.PtrToStringUni(ReadOption(array, 1, stride).Value.pszValue) ?? "",
+                    Bypass = Marshal.PtrToStringUni(ReadOption(array, 2, stride).Value.pszValue) ?? "",
+                    Pac = Marshal.PtrToStringUni(ReadOption(array, 3, stride).Value.pszValue) ?? ""
+                };
+                return true;
+            }
+            finally
+            {
+                if (array != IntPtr.Zero)
+                {
+                    for (int i = 1; i < initialized; i++)
+                    {
+                        IntPtr ptr = ReadOption(array, i, stride).Value.pszValue;
+                        if (ptr != IntPtr.Zero) GlobalFree(ptr);
+                    }
+                    Marshal.FreeHGlobal(array);
+                }
+                if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                if (connection != IntPtr.Zero) Marshal.FreeHGlobal(connection);
+            }
+        }
+
+        private static INTERNET_PER_CONN_OPTION ReadOption(IntPtr array, int index, int stride)
+        {
+            return (INTERNET_PER_CONN_OPTION)Marshal.PtrToStructure(IntPtr.Add(array, index * stride), typeof(INTERNET_PER_CONN_OPTION));
+        }
+
         private static bool SetWinInetConnectionOptions(string connectionName, int flags, string proxyServer, string proxyBypass, string pacUrl, out int win32Error)
         {
             win32Error = 0;
@@ -467,7 +523,7 @@ namespace YeLink
             options[0].Value.dwValue = flags;
 
             IntPtr pServer = Marshal.StringToHGlobalUni(proxyServer ?? "");
-            IntPtr pBypass = Marshal.StringToHGlobalUni(string.IsNullOrWhiteSpace(proxyBypass) ? "<local>" : proxyBypass);
+            IntPtr pBypass = Marshal.StringToHGlobalUni(proxyBypass ?? "");
             IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl ?? "");
             IntPtr pConn = string.IsNullOrWhiteSpace(connectionName) ? IntPtr.Zero : Marshal.StringToHGlobalUni(connectionName);
             IntPtr pOptions = IntPtr.Zero;
@@ -533,20 +589,7 @@ namespace YeLink
 
             lock (ProxyWriteLock)
             {
-                int err;
-                bool ok = SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out err);
-                if (!ok)
-                {
-                    detail = "设置宽带「" + connectionName + "」为本地直连失败（Win32 错误 " + err + "）。";
-                    AppLogger.Error(detail);
-                    return false;
-                }
-
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-                detail = "已确保宽带「" + connectionName + "」使用本地直连。";
-                AppLogger.Info(detail);
-                return true;
+                return WriteVerifiedConnection(connectionName, new ProxyOptions { Flags = PROXY_TYPE_DIRECT }, out detail);
             }
         }
 
@@ -564,9 +607,9 @@ namespace YeLink
             }
 
             var diag = Diagnose(cfg.ConnectionName);
-            bool deadProxy = diag.HasEffectiveSystemProxy && !diag.ProxyPortListening;
+            bool deadProxy = diag.ProxyAllRoutesFailed;
 
-            if (deadProxy)
+            if (deadProxy && !cfg.ProxySyncEnabled)
             {
                 string directDetail;
                 bool directOk = EnsureDirectForConnection(cfg.ConnectionName, out directDetail);
@@ -586,6 +629,12 @@ namespace YeLink
                 return true;
             }
 
+            if (deadProxy)
+            {
+                if (TryRepairAffectedConnection(cfg.ConnectionName, diag.SystemOptions, out detail)) return true;
+                detail = "已确认系统代理失效，保留当前宽带配置，等待代理恢复。";
+                return false;
+            }
             return SyncSystemProxyToPppoe(cfg.ConnectionName, out detail);
         }
 
@@ -609,10 +658,17 @@ namespace YeLink
 
             if (enablePersistentSync && preDiag.HasEffectiveSystemProxy && preDiag.ProxyPortListening && !cfg.ProxySyncEnabled)
             {
-                cfg.ProxySyncEnabled = true;
-                ConfigStore.Save(cfg);
-                configChanged = true;
-                detail += "（已自动开启宽带代理同步，避免被切回直连）";
+                bool enabled = false;
+                ConfigStore.UpdateIf(latest =>
+                {
+                    if (latest.ProxySyncEnabled || !string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    latest.ProxySyncEnabled = true;
+                    enabled = true;
+                    return true;
+                });
+                configChanged = enabled;
+                if (enabled) detail += "（已自动开启宽带代理同步，避免被切回直连）";
             }
             return true;
         }
@@ -628,102 +684,84 @@ namespace YeLink
 
             lock (ProxyWriteLock)
             {
-                bool sysEnabled;
-                string sysServer;
-                string sysBypass;
-                string sysPac;
-                if (!ReadSystemProxyRoot(out sysEnabled, out sysServer, out sysBypass, out sysPac))
+                ProxyOptions system;
+                if (!TryReadSystemOptions(out system))
                 {
-                    detail = "无法读取 Windows 系统代理配置（Internet Settings），已中止同步。";
-                    AppLogger.Error(detail);
+                    detail = "无法读取 Windows 系统代理配置，已停止同步。";
                     return false;
                 }
-
-                // 安全门禁：系统代理或本机 PAC 指向未监听的死端口时，绝不把死代理写入宽带连接，且严格校验切直连返回值
-                if (sysEnabled && !string.IsNullOrEmpty(sysServer) && !CheckProxyPortListening(sysServer))
+                var health = EvaluateProxyHealth(system, CheckProxyEndpointListening, CheckPacEndpointListening);
+                if (health.HasFailure)
                 {
-                    int directErr;
-                    bool directOk = SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out directErr);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-                    if (!directOk)
-                    {
-                        detail = "检测到系统代理（" + sysServer + "）未监听，但将宽带「" + connectionName + "」重置直连失败（Win32 错误 " + directErr + "）。";
-                        AppLogger.Error(detail);
-                        return false;
-                    }
-                    detail = "检测到系统代理（" + sysServer + "）端口未监听，已拒绝同步死代理并将宽带「" + connectionName + "」保持为本地直连。";
-                    AppLogger.Warn(detail);
+                    detail = "至少一条代理路径未监听，已停止同步，请检查相应协议端口。";
                     return false;
                 }
-                if (!sysEnabled && !string.IsNullOrEmpty(sysPac) && !CheckPacEndpointListening(sysPac))
+                return WriteVerifiedConnection(connectionName, system, out detail);
+            }
+        }
+
+        internal static bool MatchProxyReadback(ProxyOptions expected, ProxyOptions actual, bool recordExists)
+        {
+            return recordExists && expected.SameAs(actual);
+        }
+
+        private static bool WriteVerifiedConnection(string connectionName, ProxyOptions desired, out string detail)
+        {
+            int error;
+            if (!SetWinInetConnectionOptions(connectionName, desired.Flags, desired.Server, desired.Bypass, desired.Pac, out error))
+            {
+                detail = "WinINet 写入宽带代理失败（错误 " + error + "）。";
+                return false;
+            }
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+            InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+            ProxyOptions current;
+            bool exists = ReadSingleConnectionEntry(connectionName, null) != null;
+            if (!TryReadConnectionOptions(connectionName, out current) || !MatchProxyReadback(desired, current, exists))
+            {
+                detail = "WinINet 写入后无法确认目标宽带代理配置，或回读项目不一致。";
+                return false;
+            }
+            detail = HasProxy(desired.Flags) ? "已同步并核对宽带代理设置。" : "已核对宽带直连设置。";
+            return true;
+        }
+
+        internal static bool CanRepairAffectedProxy(ProxyOptions observed, ProxyOptions current, ProxyOptions target, ProxyHealth health)
+        {
+            return observed != null && health.AllFailed && observed.SameAs(current) && current.SameAs(target);
+        }
+
+        internal static bool TryRepairAffectedConnection(string connectionName, ProxyOptions observed, out string detail)
+        {
+            detail = "";
+            lock (ProxyWriteLock)
+            {
+                ProxyOptions current, target, beforeWrite;
+                if (ReadSingleConnectionEntry(connectionName, null) == null ||
+                    !TryReadSystemOptions(out current) || !TryReadConnectionOptions(connectionName, out target)) return false;
+                var health = EvaluateProxyHealth(current, CheckProxyEndpointListening, CheckPacEndpointListening);
+                if (!CanRepairAffectedProxy(observed, current, target, health)) return false;
+                string backupDir = CreateBackupFolder();
+                string error;
+                if (!BackupProxyState(backupDir, out error))
                 {
-                    int directErr;
-                    bool directOk = SetWinInetConnectionOptions(connectionName, PROXY_TYPE_DIRECT, "", "<local>", "", out directErr);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                    InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-                    if (!directOk)
-                    {
-                        detail = "检测到本机 PAC（" + sysPac + "）未监听，但将宽带「" + connectionName + "」重置直连失败（Win32 错误 " + directErr + "）。";
-                        AppLogger.Error(detail);
-                        return false;
-                    }
-                    detail = "检测到本机 PAC 地址（" + sysPac + "）未监听，已拒绝同步并将宽带「" + connectionName + "」保持为本地直连。";
-                    AppLogger.Warn(detail);
+                    detail = "无法备份代理设置，保留当前宽带配置。";
                     return false;
                 }
-
-                int flags = PROXY_TYPE_DIRECT;
-                if (sysEnabled && !string.IsNullOrEmpty(sysServer)) flags |= PROXY_TYPE_PROXY;
-                if (!string.IsNullOrEmpty(sysPac)) flags |= PROXY_TYPE_AUTO_PROXY_URL;
-
-                int err;
-                bool ok = SetWinInetConnectionOptions(connectionName, flags, sysServer, sysBypass, sysPac, out err);
-                if (!ok)
-                {
-                    detail = "WinINet 同步代理失败（Win32 错误 " + err + "）。请确认连接名「" + connectionName + "」存在。";
-                    AppLogger.Error(detail);
-                    return false;
-                }
-
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-
-                // 回读校验派生副本一致性
-                var verifyEntry = ReadSingleConnectionEntry(connectionName, null);
-                bool expectProxy = (flags != PROXY_TYPE_DIRECT);
-                if (verifyEntry != null && verifyEntry.ProxyEnabled != expectProxy)
-                {
-                    detail = "WinINet 返回成功但回读宽带「" + connectionName + "」注册表状态不一致（预期=" + (expectProxy ? "代理" : "直连") + "，实际=" + (verifyEntry.ProxyEnabled ? "代理" : "直连") + "）。";
-                    AppLogger.Warn(detail);
-                    return false;
-                }
-
-                detail = (flags == PROXY_TYPE_DIRECT)
-                    ? "已将宽带「" + connectionName + "」同步为本地直连。"
-                    : "已通过 WinINet 将系统代理（" + (string.IsNullOrEmpty(sysServer) ? sysPac : sysServer) + "）同步到宽带「" + connectionName + "」。";
-                AppLogger.Info(detail);
-                return true;
+                if (!TryReadSystemOptions(out beforeWrite) || !current.SameAs(beforeWrite) ||
+                    !TryReadConnectionOptions(connectionName, out target) || !current.SameAs(target) ||
+                    !EvaluateProxyHealth(beforeWrite, CheckProxyEndpointListening, CheckPacEndpointListening).AllFailed) return false;
+                return WriteVerifiedConnection(connectionName, new ProxyOptions { Flags = PROXY_TYPE_DIRECT }, out detail);
             }
         }
 
         public static string CreateBackupFolder()
         {
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+            var config = ConfigStore.ReadForBackup();
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             string dir = Path.Combine(AppMeta.BackupDir, stamp);
             Directory.CreateDirectory(dir);
-            try
-            {
-                if (File.Exists(AppMeta.ConfigPath))
-                {
-                    string cfgRaw = File.ReadAllText(AppMeta.ConfigPath, Encoding.UTF8);
-                    FileSafe.AtomicWriteAllText(Path.Combine(dir, "config.json.bak"), cfgRaw, new UTF8Encoding(false));
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("备份 config.json 失败：" + ex.Message);
-            }
+            FileSafe.AtomicWriteAllText(Path.Combine(dir, "config.json.bak"), JsonHelper.Serialize(config), new UTF8Encoding(false));
             PruneOldBackups(20);
             return dir;
         }
@@ -933,7 +971,7 @@ namespace YeLink
             using (var sha = SHA256.Create())
             using (var ms = new MemoryStream())
             {
-                string[] parts = new[] { "connections_backup.reg", "internet_settings_root.json", "rasphone.pbk.bak" };
+                string[] parts = new[] { "connections_backup.reg", "internet_settings_root.json", "rasphone.pbk.bak", "config.json.bak" };
                 foreach (string name in parts)
                 {
                     string p = Path.Combine(backupDir, name);
@@ -1047,10 +1085,21 @@ namespace YeLink
             out bool needPasswordInput,
             out string detectedUsername)
         {
+            lock (ProxyWriteLock)
+            {
+                return MigrateWithBackup(sourceName, targetName, config, out needPasswordInput, out detectedUsername);
+            }
+        }
+
+        private static string MigrateWithBackup(string sourceName, string targetName, YeLinkConfig config,
+            out bool needPasswordInput, out string detectedUsername)
+        {
             needPasswordInput = false;
             detectedUsername = "";
             if (string.IsNullOrWhiteSpace(targetName)) targetName = "Broadband";
             string cleanTarget = targetName.Trim();
+
+            var chosenDpapi = PreflightMigration(sourceName, cleanTarget);
 
             string backupDir = CreateBackupFolder();
             string bakErr;
@@ -1094,15 +1143,6 @@ namespace YeLink
                 }
             }
 
-            // 凭据独立化处理
-            var existingTargetDpapiRes = CredentialService.LoadForConnectionDetailed(cleanTarget);
-            var existingSrcDpapiRes = CredentialService.LoadForConnectionDetailed(sourceName);
-            if (existingTargetDpapiRes.Status == CredentialReadStatus.Unreadable)
-            {
-                throw new InvalidOperationException(existingTargetDpapiRes.ErrorMessage);
-            }
-            CredentialRecord chosenDpapi = existingTargetDpapiRes.Record ?? existingSrcDpapiRes.Record;
-
             string credNote;
             if (chosenDpapi != null && !string.IsNullOrEmpty(chosenDpapi.Username) && !string.IsNullOrEmpty(chosenDpapi.Password))
             {
@@ -1145,8 +1185,14 @@ namespace YeLink
                 }
             }
 
-            config.ConnectionName = cleanTarget;
-            ConfigStore.Save(config);
+            config = ConfigStore.Update(latest =>
+            {
+                if (!string.Equals(latest.ConnectionName, cleanTarget, StringComparison.OrdinalIgnoreCase))
+                    latest.HasEverConnected = false;
+                latest.ConnectionName = cleanTarget;
+                latest.UseWindowsSavedCredential = config.UseWindowsSavedCredential;
+                latest.CredentialSourceEntry = config.CredentialSourceEntry;
+            });
 
             string syncMsg;
             ApplyPostDialNetworkPolicy(config, out syncMsg);
@@ -1157,22 +1203,65 @@ namespace YeLink
 
             string summary = string.Format("迁移完成：{0}，清理 {1} 条明确乱码项；{2}。（{3}）",
                 clonePhrase, cleaned, credNote, syncMsg);
-            AppLogger.Info(summary);
+            AppLogger.Info("宽带迁移已完成，清理明确乱码项 " + cleaned + " 条。");
             return summary;
+        }
+
+        internal static CredentialRecord PreflightMigration(string sourceName, string cleanTarget, string fixturePhonebook = null)
+        {
+            RasEngine.ValidateMigrationEntries(sourceName, cleanTarget, fixturePhonebook);
+            var sourceCredential = CredentialService.LoadForConnectionDetailed(sourceName, promoteLegacy: false);
+            var targetCredential = CredentialService.LoadForConnectionDetailed(cleanTarget, promoteLegacy: false, allowUnboundLegacy: false);
+            if (sourceCredential.Status == CredentialReadStatus.Unreadable)
+                throw new InvalidOperationException(sourceCredential.ErrorMessage);
+            if (targetCredential.Status == CredentialReadStatus.Unreadable)
+                throw new InvalidOperationException(targetCredential.ErrorMessage);
+            return targetCredential.Record ?? sourceCredential.Record;
         }
 
         public static string GetLatestBackupTimestamp(bool requirePhonebook)
         {
-            if (!Directory.Exists(AppMeta.BackupDir)) return "";
-            var dirs = Directory.GetDirectories(AppMeta.BackupDir)
-                .OrderByDescending(d => Path.GetFileName(d))
-                .ToList();
-            foreach (string d in dirs)
+            string candidate = SelectRestorableBackup(AppMeta.BackupDir, requirePhonebook);
+            return candidate == null ? "" : Path.GetFileName(candidate);
+        }
+
+        internal static string SelectRestorableBackup(string root, bool requirePhonebook)
+        {
+            if (!Directory.Exists(root)) return null;
+            return Directory.GetDirectories(root).OrderByDescending(Path.GetFileName)
+                .FirstOrDefault(dir => IsRestorableBackup(dir, requirePhonebook));
+        }
+
+        private static bool IsRestorableBackup(string directory, bool requirePhonebook)
+        {
+            try
             {
-                if (!requirePhonebook || File.Exists(Path.Combine(d, "rasphone.pbk.bak")))
-                    return Path.GetFileName(d);
+                string config = File.ReadAllText(Path.Combine(directory, "config.json.bak"), Encoding.UTF8);
+                var cfg = JsonHelper.Deserialize<YeLinkConfig>(config);
+                if (cfg == null || !config.Contains("\"configVersion\"") || !config.Contains("\"connectionName\"")) return false;
+                string root = File.ReadAllText(Path.Combine(directory, "internet_settings_root.json"), Encoding.UTF8);
+                var settings = JsonHelper.Deserialize<InternetSettingsRootBackup>(root);
+                if (settings == null || !new[] { "hasProxyEnable", "hasProxyServer", "hasProxyOverride", "hasAutoConfigUrl", "hasAutoDetect" }
+                    .All(key => root.Contains("\"" + key + "\""))) return false;
+                string registry = File.ReadAllText(Path.Combine(directory, "connections_backup.reg"));
+                if (!registry.StartsWith("Windows Registry Editor Version 5.00", StringComparison.Ordinal) ||
+                    registry.IndexOf(@"[HKEY_CURRENT_USER\" + ConnectionsKey + "]", StringComparison.OrdinalIgnoreCase) < 0) return false;
+                string phonebook = Path.Combine(directory, "rasphone.pbk.bak");
+                string originFile = Path.Combine(directory, "rasphone_origin.txt");
+                if (!requirePhonebook && !File.Exists(phonebook) && !File.Exists(originFile)) return true;
+                if (!File.Exists(phonebook) || !File.Exists(originFile)) return false;
+                string origin = File.ReadAllText(originFile, Encoding.UTF8).Trim();
+                if (!string.Equals(origin, RasEngine.UserPhonebookPath, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(origin, RasEngine.AllUsersPhonebookPath, StringComparison.OrdinalIgnoreCase)) return false;
+                Encoding encoding;
+                return RasEngine.ParsePhonebookText(RasEngine.ReadTextDetectEncoding(phonebook, out encoding), phonebook, false).Count > 0;
             }
-            return "";
+            catch (Exception ex)
+            {
+                if (!(ex is IOException) && !(ex is UnauthorizedAccessException) &&
+                    !(ex is SerializationException) && !(ex is ArgumentException) && !(ex is System.Xml.XmlException)) throw;
+                return false;
+            }
         }
 
         private static bool RestoreInternetSettingsRoot(string rootJsonPath, out string error)
@@ -1225,26 +1314,10 @@ namespace YeLink
         {
             lock (ProxyWriteLock)
             {
-                if (!Directory.Exists(AppMeta.BackupDir))
-                    throw new InvalidOperationException("还没有可还原的备份记录。");
-
-                var dirs = Directory.GetDirectories(AppMeta.BackupDir)
-                    .OrderByDescending(d => Path.GetFileName(d))
-                    .ToList();
-                if (dirs.Count == 0)
-                    throw new InvalidOperationException("还没有可还原的备份记录。");
-
-                string chosen = null;
-                if (string.Equals(restoreKind, "phonebook", StringComparison.OrdinalIgnoreCase))
-                {
-                    chosen = dirs.FirstOrDefault(d => File.Exists(Path.Combine(d, "rasphone.pbk.bak")));
-                    if (string.IsNullOrEmpty(chosen))
-                        throw new InvalidOperationException("没有找到包含电话簿（宽带迁移/删除前）的备份记录。");
-                }
-                else
-                {
-                    chosen = dirs[0];
-                }
+                bool requirePhonebook = string.Equals(restoreKind, "phonebook", StringComparison.OrdinalIgnoreCase);
+                string chosen = SelectRestorableBackup(AppMeta.BackupDir, requirePhonebook);
+                if (chosen == null)
+                    throw new InvalidOperationException(requirePhonebook ? "没有完整的电话簿回滚备份。" : "没有完整的代理回滚备份。");
 
                 var restored = new List<string>();
                 var failures = new List<string>();
@@ -1334,15 +1407,15 @@ namespace YeLink
                 }
 
                 string cfgBak = Path.Combine(chosen, "config.json.bak");
-                bool restoredConfig = false;
                 if (File.Exists(cfgBak))
                 {
                     try
                     {
                         string cfgRaw = File.ReadAllText(cfgBak, Encoding.UTF8);
-                        FileSafe.AtomicWriteAllText(AppMeta.ConfigPath, cfgRaw, new UTF8Encoding(false));
+                        var savedConfig = JsonHelper.Deserialize<YeLinkConfig>(cfgRaw);
+                        if (savedConfig == null) throw new InvalidDataException("配置备份为空。");
+                        ConfigStore.Replace(savedConfig);
                         restored.Add("YeLink 配置");
-                        restoredConfig = true;
                     }
                     catch (Exception ex)
                     {
@@ -1356,32 +1429,8 @@ namespace YeLink
                     throw new InvalidOperationException("备份目录 " + Path.GetFileName(chosen) + " 还原失败" + failReason);
                 }
 
-                // 兼容回滚旧版 v1.5 备份（无 config.json.bak）：若还原后的电话簿已不含当前目标连接，自动校准回可用宽带
-                string recalibrateNote = "";
-                if (!restoredConfig && File.Exists(pbkBak))
-                {
-                    try
-                    {
-                        var curCfg = ConfigStore.Load();
-                        var entriesAfter = RasEngine.ListPhonebookEntries().Where(e => e.IsPppoe).ToList();
-                        bool stillExists = entriesAfter.Any(e => string.Equals(e.Name, curCfg.ConnectionName, StringComparison.OrdinalIgnoreCase));
-                        if (!stillExists && entriesAfter.Count > 0)
-                        {
-                            var fallback = entriesAfter.FirstOrDefault(e => !e.HasNonAscii) ?? entriesAfter[0];
-                            curCfg.ConnectionName = fallback.Name;
-                            curCfg.CredentialSourceEntry = "";
-                            ConfigStore.Save(curCfg);
-                            recalibrateNote = "，已自动将目标连接校准为「" + fallback.Name + "」";
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.Warn("还原后校准宽带连接失败：" + ex.Message);
-                    }
-                }
-
                 string failSuffix = failures.Count > 0 ? ("；部分项失败：" + string.Join("；", failures)) : "";
-                string msg = "已从备份 " + Path.GetFileName(chosen) + " 还原：" + string.Join("、", restored) + recalibrateNote + failSuffix + "。（提示：备份不含 Windows 加密密码，还原后如无法拨号请补输一次密码）";
+                string msg = "已从备份 " + Path.GetFileName(chosen) + " 还原：" + string.Join("、", restored) + failSuffix + "。（提示：备份不含 Windows 加密密码，还原后如无法拨号请补输一次密码）";
                 if (failures.Count > 0) AppLogger.Warn(msg);
                 else AppLogger.Info(msg);
                 return msg;
@@ -1497,101 +1546,93 @@ namespace YeLink
             var diag = Diagnose(targetConnectionName);
             var res = new ProbeResult();
 
-            // 1. Direct probe
-            var sw1 = Stopwatch.StartNew();
-            try
-            {
-                var req = (HttpWebRequest)WebRequest.Create(directUrl);
-                req.Proxy = null;
-                req.Timeout = 4500;
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                {
-                    sw1.Stop();
-                    res.DirectOk = ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 400);
-                    res.DirectMs = (int)sw1.ElapsedMilliseconds;
-                    res.DirectNote = "HTTP " + (int)resp.StatusCode + " · " + res.DirectMs + " ms";
-                }
-            }
-            catch (Exception ex)
-            {
-                sw1.Stop();
-                res.DirectOk = false;
-                res.DirectMs = (int)sw1.ElapsedMilliseconds;
-                res.DirectNote = "直连失败（" + ex.Message + "）";
-            }
+            int elapsed;
+            string status;
+            res.DirectOk = TryHttpProbe(directUrl, null, out elapsed, out status);
+            res.DirectMs = elapsed;
+            res.DirectNote = "系统默认路由（请求禁用代理） · " + status;
 
-            // 2. Proxy probe
+            var options = diag.SystemOptions;
+            if (options == null)
+            {
+                res.ProxyNote = "无法读取系统代理设置，未验证代理出口。";
+                return res;
+            }
             if (!diag.HasEffectiveSystemProxy)
             {
-                res.ProxyOk = false;
-                res.ProxyMs = 0;
-                res.ProxyNote = "当前未开启系统代理";
+                res.ProxyNote = "系统未配置代理路径。";
+                return res;
+            }
+            var endpoints = ParseProxyEndpoints(options.Server);
+            Uri requestUrl = new Uri(proxyUrl);
+            string endpoint;
+            if ((options.Flags & PROXY_TYPE_PROXY) == 0 ||
+                (!endpoints.TryGetValue(requestUrl.Scheme, out endpoint) && !endpoints.TryGetValue("*", out endpoint)))
+            {
+                res.ProxyNote = UnverifiedProxyNote(options, CheckPacEndpointListening(options.Pac));
                 return res;
             }
 
-            if (!diag.SystemProxyEnabled || string.IsNullOrWhiteSpace(diag.SystemProxyServer))
+            Uri proxy;
+            string address = endpoint.Contains("://") ? endpoint : "http://" + endpoint;
+            if (!Uri.TryCreate(address, UriKind.Absolute, out proxy) || proxy.Scheme != "http" || proxy.UserInfo.Length != 0)
             {
-                // PAC-only mode
-                res.ProxyOk = diag.ProxyPortListening;
-                res.ProxySyncWarning = !diag.IsSynced;
-                res.ProxyNote = diag.ProxyPortListening
-                    ? (diag.IsSynced ? "PAC 已启用并已同步到宽带" : "PAC 已启用，但宽带尚未同步（浏览器可能仍直连）")
-                    : "PAC 端口未监听";
+                res.ProxyNote = "该代理协议或认证形式未实测。";
                 return res;
             }
 
-            string proxyAddr = diag.SystemProxyServer;
-            if (proxyAddr.Contains("="))
+            var explicitProxy = new WebProxy(proxy);
+            if (explicitProxy.IsBypassed(requestUrl))
             {
-                string[] parts = proxyAddr.Split(';');
-                string picked = parts.FirstOrDefault(p => p.Trim().StartsWith("http=", StringComparison.OrdinalIgnoreCase)) ?? parts[0];
-                int eq = picked.IndexOf('=');
-                proxyAddr = eq >= 0 ? picked.Substring(eq + 1).Trim() : picked.Trim();
+                res.ProxyNote = "探测地址会绕过代理，未验证代理出口。";
+                return res;
             }
-            if (!proxyAddr.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                !proxyAddr.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            {
-                proxyAddr = "http://" + proxyAddr;
-            }
+            res.ProxyOk = TryHttpProbe(proxyUrl, explicitProxy, out elapsed, out status);
+            res.ProxyMs = elapsed;
+            res.ProxySyncWarning = !diag.IsSynced;
+            res.ProxyNote = "显式 " + requestUrl.Scheme.ToUpperInvariant() + " 代理请求 · " + status +
+                (diag.IsSynced ? "。未绑定指定宽带。" : "。目标宽带代理设置尚未同步。");
+            return res;
+        }
 
-            var sw2 = Stopwatch.StartNew();
+        internal static string UnverifiedProxyNote(ProxyOptions options, bool? pacListening)
+        {
+            if ((options.Flags & PROXY_TYPE_AUTO_PROXY_URL) != 0)
+            {
+                if (!pacListening.HasValue) return "PAC 地址已配置，未读取脚本或验证代理出口。";
+                return pacListening.Value
+                    ? "仅验证本机 PAC 端口在监听，代理出口还未实测。"
+                    : "本机 PAC 端口未监听，代理出口还未实测。";
+            }
+            return (options.Flags & PROXY_TYPE_AUTO_DETECT) != 0
+                ? "已启用自动检测，未执行自动代理发现或验证出口。"
+                : "探测 URL 对应的协议未配置代理，未验证代理出口。";
+        }
+
+        private static bool TryHttpProbe(string url, IWebProxy proxy, out int elapsed, out string status)
+        {
+            var sw = Stopwatch.StartNew();
             try
             {
-                var req2 = (HttpWebRequest)WebRequest.Create(proxyUrl);
-                req2.Proxy = new WebProxy(proxyAddr);
-                req2.Timeout = 6000;
-                using (var resp2 = (HttpWebResponse)req2.GetResponse())
-                using (var reader = new StreamReader(resp2.GetResponseStream(), Encoding.UTF8))
+                var request = (HttpWebRequest)WebRequest.Create(url);
+                request.Proxy = proxy;
+                request.Timeout = 4500;
+                request.AllowAutoRedirect = false;
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    string body = reader.ReadToEnd();
-                    sw2.Stop();
-                    string loc = "";
-                    foreach (string line in body.Split('\n'))
-                    {
-                        if (line.StartsWith("loc=")) { loc = line.Substring(4).Trim(); break; }
-                    }
-                    res.ProxyOk = true;
-                    res.ProxyMs = (int)sw2.ElapsedMilliseconds;
-                    if (!diag.IsSynced)
-                    {
-                        res.ProxySyncWarning = true;
-                        res.ProxyNote = "代理端口通畅（" + res.ProxyMs + " ms），但宽带未同步，浏览器仍直连";
-                    }
-                    else
-                    {
-                        res.ProxyNote = "代理通畅" + (string.IsNullOrEmpty(loc) ? "" : "（出口 " + loc + "）") + " · " + res.ProxyMs + " ms";
-                    }
+                    elapsed = (int)sw.ElapsedMilliseconds;
+                    int code = (int)response.StatusCode;
+                    status = "HTTP " + code + " · " + elapsed + " ms";
+                    return code >= 200 && code < 300;
                 }
             }
-            catch (Exception ex)
+            catch (WebException ex)
             {
-                sw2.Stop();
-                res.ProxyOk = false;
-                res.ProxyMs = (int)sw2.ElapsedMilliseconds;
-                res.ProxyNote = "经代理请求失败（" + ex.Message + "）";
+                if (ex.Response != null) ex.Response.Dispose();
+                elapsed = (int)sw.ElapsedMilliseconds;
+                status = "请求失败（" + ex.Status + "，" + elapsed + " ms）";
+                return false;
             }
-
-            return res;
         }
     }
 }

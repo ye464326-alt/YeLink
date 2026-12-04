@@ -113,21 +113,11 @@ namespace YeLink
                 rasError = 87;
                 return false;
             }
-            string pbk = overridePbkPath ?? ResolvePhonebookPath(connectionName);
+            string pbk = overridePbkPath ?? ResolveUniquePppoePath(connectionName);
             if (string.IsNullOrEmpty(pbk))
             {
                 rasError = 623;
                 return false;
-            }
-
-            // 第一性原理防护：写入前先解除可能残留的共享 DialParamsUID，避免改写到原中文宽带的凭据槽
-            try
-            {
-                EnsureUniqueDialParamsUid(connectionName, pbk);
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Warn("写入系统凭据前检查共享 DialParamsUID 失败（将继续尝试写入）：" + ex.Message);
             }
 
             var p = new RASDIALPARAMS
@@ -144,8 +134,9 @@ namespace YeLink
             };
             try
             {
-                rasError = RasSetEntryDialParamsW(pbk, ref p, false);
-                return rasError == 0;
+                return TryWriteIndependentCredentials(
+                    () => VerifyIndependentCredentialSlot(connectionName, pbk, overridePbkPath != null),
+                    () => RasSetEntryDialParamsW(pbk, ref p, false), out rasError);
             }
             finally
             {
@@ -154,9 +145,72 @@ namespace YeLink
             }
         }
 
+        internal static bool TryWriteIndependentCredentials(Func<bool> verify, Func<int> write, out int error)
+        {
+            try
+            {
+                if (verify())
+                {
+                    error = write();
+                    return error == 0;
+                }
+            }
+            catch (Exception)
+            {
+                AppLogger.Warn("验证或同步 Windows 凭据失败。");
+            }
+            error = 13; // The credential destination could not be safely verified.
+            return false;
+        }
+
+        internal static bool VerifyIndependentCredentialSlot(string name, string path, bool singlePhonebook)
+        {
+            var entries = ReadCredentialSlotEntries(path, singlePhonebook);
+            var target = entries.SingleOrDefault(e => SameEntry(e, name, path));
+            if (target == null || !target.IsPppoe) return false;
+            if (ReadDialUid(target.DialParamsUid) == 0 || HasSharedCredentialSlot(target, entries))
+                EnsureUniqueDialParamsUid(name, path, entries, true);
+            entries = ReadCredentialSlotEntries(path, singlePhonebook);
+            target = entries.SingleOrDefault(e => SameEntry(e, name, path));
+            return target != null && target.IsPppoe && ReadDialUid(target.DialParamsUid) != 0 &&
+                !HasSharedCredentialSlot(target, entries);
+        }
+
+        private static List<PhonebookEntryInfo> ReadCredentialSlotEntries(string path, bool singlePhonebook)
+        {
+            if (singlePhonebook)
+            {
+                Encoding encoding;
+                return ParsePhonebookText(ReadTextDetectEncoding(path, out encoding), path, false);
+            }
+            bool failed;
+            var entries = ListPhonebookEntries(out failed, true);
+            if (failed) throw new IOException("无法验证所有电话簿的凭据槽。");
+            return entries;
+        }
+
+        private static bool SameEntry(PhonebookEntryInfo entry, string name, string path)
+        {
+            return string.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(entry.PhonebookPath, path, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool HasSharedCredentialSlot(PhonebookEntryInfo entry, List<PhonebookEntryInfo> entries)
+        {
+            uint uid = ReadDialUid(entry.DialParamsUid);
+            return uid != 0 && entries.Any(peer => !SameEntry(peer, entry.Name, entry.PhonebookPath) &&
+                ReadDialUid(peer.DialParamsUid) == uid);
+        }
+
+        private static uint ReadDialUid(string text)
+        {
+            uint uid;
+            return uint.TryParse(text, out uid) ? uid : 0;
+        }
+
         public static RasDialOutcome DialWithWindowsSavedCredential(string connectionName)
         {
-            string pbk = ResolvePhonebookPath(connectionName);
+            string pbk = ResolveUniquePppoePath(connectionName);
             if (string.IsNullOrEmpty(pbk))
             {
                 return new RasDialOutcome
@@ -185,7 +239,13 @@ namespace YeLink
                 };
             }
 
-            HangUpStale(connectionName);
+            RasDialOutcome staleFail;
+            if (!TryHangUpStaleForDial(connectionName, out staleFail))
+            {
+                p.szPassword = "";
+                p.szUserName = "";
+                return staleFail;
+            }
 
             IntPtr handle = IntPtr.Zero;
             int rc;
@@ -445,7 +505,7 @@ namespace YeLink
             return ListPhonebookEntries(out readFailed);
         }
 
-        public static List<PhonebookEntryInfo> ListPhonebookEntries(out bool readFailed)
+        public static List<PhonebookEntryInfo> ListPhonebookEntries(out bool readFailed, bool preserveDuplicateNames = false)
         {
             readFailed = false;
             var list = new List<PhonebookEntryInfo>();
@@ -465,7 +525,7 @@ namespace YeLink
                     string text = ReadTextDetectEncoding(item.Path, out enc);
                     foreach (var entry in ParsePhonebookText(text, item.Path, item.IsAllUsers))
                     {
-                        if (seen.Add(entry.Name)) list.Add(entry);
+                        if (preserveDuplicateNames || seen.Add(entry.Name)) list.Add(entry);
                     }
                 }
                 catch (Exception ex)
@@ -497,7 +557,7 @@ namespace YeLink
         /// <summary>
         /// 若目标条目与其他条目共享了非零 DialParamsUID，将其替换为独立的随机正整数 UID，彻底断开凭据耦合。
         /// </summary>
-        public static bool EnsureUniqueDialParamsUid(string connectionName, string pbkPath)
+        public static bool EnsureUniqueDialParamsUid(string connectionName, string pbkPath, List<PhonebookEntryInfo> knownEntries = null, bool assignMissing = false)
         {
             if (string.IsNullOrWhiteSpace(connectionName) || string.IsNullOrWhiteSpace(pbkPath) || !File.Exists(pbkPath))
                 return false;
@@ -508,20 +568,18 @@ namespace YeLink
             var self = parsed.FirstOrDefault(e => string.Equals(e.Name, connectionName, StringComparison.OrdinalIgnoreCase));
             if (self == null) return false;
 
-            bool shared = !string.IsNullOrWhiteSpace(self.DialParamsUid) &&
-                self.DialParamsUid != "0" &&
-                parsed.Any(e => !string.Equals(e.Name, self.Name, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(e.DialParamsUid, self.DialParamsUid, StringComparison.OrdinalIgnoreCase));
-            if (!shared) return false;
+            var peers = knownEntries ?? parsed;
+            if (!HasSharedCredentialSlot(self, peers) && !(assignMissing && ReadDialUid(self.DialParamsUid) == 0)) return false;
 
-            var usedUids = new HashSet<string>(parsed.Select(e => e.DialParamsUid ?? ""), StringComparer.OrdinalIgnoreCase);
+            var usedUids = new HashSet<uint>(peers.Select(e => ReadDialUid(e.DialParamsUid)));
             var rng = new Random(Guid.NewGuid().GetHashCode());
-            string newUid = "0";
+            uint newUid = 0;
             for (int tries = 0; tries < 20; tries++)
             {
-                string cand = rng.Next(100000, int.MaxValue).ToString();
-                if (!usedUids.Contains(cand)) { newUid = cand; break; }
+                uint candidate = (uint)rng.Next(100000, int.MaxValue);
+                if (!usedUids.Contains(candidate)) { newUid = candidate; break; }
             }
+            if (newUid == 0) throw new InvalidOperationException("无法分配独立宽带凭据槽。");
 
             var lines = text.Replace("\r\n", "\n").Split('\n');
             var output = new List<string>(lines.Length);
@@ -627,6 +685,14 @@ namespace YeLink
             AppLogger.Info("已新建标准纯英文 PPPoE 宽带连接「" + cleanName + "」。");
         }
 
+        internal static string ResolveUniquePppoePath(string name)
+        {
+            bool failed;
+            var entries = ListPhonebookEntries(out failed, true);
+            var matches = entries.Where(entry => string.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            return !failed && matches.Count == 1 && matches[0].IsPppoe ? matches[0].PhonebookPath : null;
+        }
+
         public static string ResolvePhonebookPath(string connectionName, List<PhonebookEntryInfo> preloaded = null)
         {
             if (string.IsNullOrWhiteSpace(connectionName)) return null;
@@ -639,6 +705,21 @@ namespace YeLink
         /// <summary>
         /// 将中文宽带克隆为纯英文连接。严格剥离 Guid 与 DialParamsUID（写入 DialParamsUID=0），确保不与源连接共用 Windows 凭据槽。
         /// </summary>
+        internal static List<PhonebookEntryInfo> ValidateMigrationEntries(string sourceName, string targetName, string overridePbkPath = null)
+        {
+            if (string.IsNullOrWhiteSpace(sourceName) || !IsValidAsciiEntryName(targetName) ||
+                string.Equals(sourceName, targetName.Trim(), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("请选择两个不同的宽带条目，目标名称须为英文或数字。");
+            var entries = ReadCredentialSlotEntries(overridePbkPath, overridePbkPath != null);
+            var sources = entries.Where(e => string.Equals(e.Name, sourceName, StringComparison.OrdinalIgnoreCase)).ToList();
+            var targets = entries.Where(e => string.Equals(e.Name, targetName.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+            if (sources.Count != 1 || !sources[0].IsPppoe)
+                throw new InvalidOperationException("无法唯一确认迁移源为 PPPoE 宽带。");
+            if (targets.Count > 1 || (targets.Count == 1 && !targets[0].IsPppoe))
+                throw new InvalidOperationException("目标名称与现有 VPN、其他连接或同名宽带冲突。");
+            return entries;
+        }
+
         public static bool CloneEntryToAscii(string sourceName, string targetName, string backupDir, string overridePbkPath = null)
         {
             if (string.IsNullOrWhiteSpace(sourceName)) throw new ArgumentException("源宽带连接名不能为空。");
@@ -646,13 +727,15 @@ namespace YeLink
                 throw new ArgumentException("目标连接名必须是纯英文/数字（例如 Broadband）。");
 
             string cleanTarget = targetName.Trim();
-            string srcPbk = overridePbkPath ?? ResolvePhonebookPath(sourceName);
+            var known = ValidateMigrationEntries(sourceName, cleanTarget, overridePbkPath);
+            string srcPbk = ResolvePhonebookPath(sourceName, known);
+            string existingTargetPath = ResolvePhonebookPath(cleanTarget, known);
             if (string.IsNullOrEmpty(srcPbk) || !File.Exists(srcPbk))
                 throw new FileNotFoundException("电话簿中找不到源宽带连接：" + sourceName);
 
             // 若源在 AllUsers 电话簿，先判断目录可写性；无管理员权限时安全落盘到当前用户电话簿并明确记录备份目标
-            string dstPbk = overridePbkPath ?? srcPbk;
-            if (overridePbkPath == null && string.Equals(srcPbk, AllUsersPhonebookPath, StringComparison.OrdinalIgnoreCase))
+            string dstPbk = existingTargetPath ?? srcPbk;
+            if (existingTargetPath == null && overridePbkPath == null && string.Equals(srcPbk, AllUsersPhonebookPath, StringComparison.OrdinalIgnoreCase))
             {
                 if (!IsDirectoryWritable(Path.GetDirectoryName(srcPbk)))
                 {
@@ -675,12 +758,9 @@ namespace YeLink
             Encoding enc;
             string text = ReadTextDetectEncoding(srcPbk, out enc);
 
-            if (string.Equals(srcPbk, dstPbk, StringComparison.OrdinalIgnoreCase) &&
-                Regex.IsMatch(text, @"(?mi)^\[" + Regex.Escape(cleanTarget) + @"\]\s*$"))
+            if (existingTargetPath != null)
             {
-                // 若已存在且曾由旧版克隆共用过 DialParamsUID，顺手解除共享
-                EnsureUniqueDialParamsUid(cleanTarget, srcPbk);
-                AppLogger.Info("电话簿中已存在英文连接「" + cleanTarget + "」，直接复用并已核验独立 UID。");
+                EnsureUniqueDialParamsUid(cleanTarget, existingTargetPath, known);
                 return false;
             }
 
@@ -734,9 +814,7 @@ namespace YeLink
                 dstBase = ReadTextDetectEncoding(dstPbk, out dstEnc).TrimEnd();
                 if (Regex.IsMatch(dstBase, @"(?mi)^\[" + Regex.Escape(cleanTarget) + @"\]\s*$"))
                 {
-                    EnsureUniqueDialParamsUid(cleanTarget, dstPbk);
-                    AppLogger.Info("当前用户电话簿中已存在英文连接「" + cleanTarget + "」，直接复用。");
-                    return false;
+                    throw new InvalidOperationException("迁移期间出现同名电话簿条目，请刷新后重试。");
                 }
             }
 
@@ -872,8 +950,7 @@ namespace YeLink
             if (overridePbkPath == null)
             {
                 var hu = HangUpDetailed(connectionName, 4000);
-                if (hu == HangUpResult.StillConnected)
-                    throw new InvalidOperationException("删除前未能断开正在活动的宽带「" + connectionName + "」，请先手动断开后再删除。");
+                RequireDisconnectedForDeletion(hu);
                 int rc = RasDeleteEntryW(pbk, connectionName);
                 if (rc != 0)
                     throw new InvalidOperationException("删除系统宽带「" + connectionName + "」失败（RAS 错误 " + rc + "）。若该连接为所有用户共享，请尝试以管理员身份或系统设置删除。");
@@ -909,11 +986,20 @@ namespace YeLink
             WritePhonebookTextSafe(pbkPath, string.Join("\r\n", output).Trim() + "\r\n", enc);
         }
 
-        private class ActiveRasConn
+        internal static void RequireDisconnectedForDeletion(HangUpResult result)
+        {
+            if (result == HangUpResult.Unknown)
+                throw new InvalidOperationException("无法确认连接已断开，已取消删除。");
+            if (result != HangUpResult.Disconnected)
+                throw new InvalidOperationException("连接仍在线，已取消删除。");
+        }
+
+        internal sealed class ActiveRasConn
         {
             public string EntryName;
             public IntPtr Handle;
             public int State;
+            public int QueryError;
         }
 
         private static List<ActiveRasConn> EnumActiveConnections(out int errorCode)
@@ -963,14 +1049,9 @@ namespace YeLink
                         int baseOff = i * recordSize;
                         IntPtr handle = Marshal.ReadIntPtr(buffer, baseOff + 4);
                         string name = Marshal.PtrToStringUni(IntPtr.Add(buffer, baseOff + entryOffset)) ?? "";
-                        int state = -1;
-                        if (handle != IntPtr.Zero)
-                        {
-                            int statusErr;
-                            int st = QueryHandleState(handle, out statusErr);
-                            if (statusErr == 0) state = st;
-                        }
-                        result.Add(new ActiveRasConn { EntryName = name, Handle = handle, State = state });
+                        int statusErr;
+                        int state = QueryHandleState(handle, out statusErr);
+                        result.Add(new ActiveRasConn { EntryName = name, Handle = handle, State = state, QueryError = statusErr });
                     }
                     break;
                 }
@@ -1069,6 +1150,20 @@ namespace YeLink
         {
             int enumErr;
             var conns = EnumActiveConnections(out enumErr);
+            var entries = preloaded ?? ListPhonebookEntries();
+            return BuildStatus(connectionName, entries, conns, enumErr);
+        }
+
+        internal static RasStatusInfo BuildStatus(string connectionName, List<PhonebookEntryInfo> entries,
+            List<ActiveRasConn> conns, int enumErr)
+        {
+            var pppoeNames = new HashSet<string>(entries.Where(e => e.IsPppoe).Select(e => e.Name), StringComparer.OrdinalIgnoreCase);
+            if (enumErr == 0)
+            {
+                var unknown = conns.FirstOrDefault(c => c.QueryError != 0 &&
+                    (string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) || pppoeNames.Contains(c.EntryName)));
+                if (unknown != null) enumErr = unknown.QueryError;
+            }
             if (enumErr != 0)
             {
                 return new RasStatusInfo
@@ -1085,10 +1180,6 @@ namespace YeLink
                 };
             }
 
-            var entries = preloaded ?? ListPhonebookEntries();
-            var pppoeNames = new HashSet<string>(
-                entries.Where(e => e.IsPppoe).Select(e => e.Name),
-                StringComparer.OrdinalIgnoreCase);
             var otherActive = conns.FirstOrDefault(c =>
                 c.State == 8192 &&
                 !string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) &&
@@ -1145,36 +1236,55 @@ namespace YeLink
             };
         }
 
+        private static bool TryHangUpStaleForDial(string connectionName, out RasDialOutcome failure)
+        {
+            failure = null;
+            try
+            {
+                HangUpStale(connectionName);
+                return true;
+            }
+            catch (InvalidOperationException ex)
+            {
+                AppLogger.Warn("拨号前清理残留句柄失败：" + ex.Message);
+                failure = new RasDialOutcome
+                {
+                    ErrorCode = -3,
+                    Message = ex.Message
+                };
+                return false;
+            }
+        }
+
         public static int HangUpStale(string connectionName)
         {
             int enumErr;
             var conns = EnumActiveConnections(out enumErr);
             if (enumErr != 0)
             {
-                AppLogger.Warn("拨号前检查半开句柄跳过（RAS 枚举失败 " + enumErr + "）。");
-                return 0;
+                throw new InvalidOperationException("拨号前无法确认 RAS 状态（错误 " + enumErr + "）。");
             }
 
             int cleaned = 0;
             var handles = new List<IntPtr>();
-            foreach (var c in conns)
+            foreach (var c in SelectHangUpTargets(conns, connectionName))
             {
-                if (string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) &&
-                    c.State != 8192 && c.Handle != IntPtr.Zero)
+                if (c.State != 8192 && c.Handle != IntPtr.Zero)
                 {
-                    if (RasHangUpW(c.Handle) == 0)
-                    {
-                        cleaned++;
-                        handles.Add(c.Handle);
-                    }
+                    int result = RasHangUpW(c.Handle);
+                    if (result != 0 && result != 6)
+                        throw new InvalidOperationException("无法清理拨号句柄（RAS 错误 " + result + "）。");
+                    handles.Add(c.Handle);
+                    if (result == 0) cleaned++;
                 }
             }
-            if (cleaned > 0)
+            if (handles.Count > 0)
             {
                 AppLogger.Warn("拨号前清理了 " + cleaned + " 个残留半开 RAS 句柄，正在等待端口释放。");
                 foreach (var h in handles)
                 {
-                    WaitForHandleDisconnected(h, connectionName, 2500);
+                    if (!WaitForHandleDisconnected(h, connectionName, 2500))
+                        throw new InvalidOperationException("无法确认旧拨号句柄已释放，本次拨号已中止。");
                 }
             }
             return cleaned;
@@ -1190,9 +1300,9 @@ namespace YeLink
                 return HangUpResult.Unknown;
             }
 
-            var targets = conns.Where(c =>
-                string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) &&
-                c.Handle != IntPtr.Zero).ToList();
+            List<ActiveRasConn> targets;
+            try { targets = SelectHangUpTargets(conns, connectionName); }
+            catch (InvalidOperationException) { return HangUpResult.Unknown; }
 
             if (targets.Count == 0)
             {
@@ -1220,10 +1330,11 @@ namespace YeLink
                     bool stillAlive = after.Any(c =>
                         string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase) &&
                         c.State != 8193);
-                    if (!stillAlive)
-                    {
+                    if (!stillAlive && !after.Any(c => c.QueryError != 0 &&
+                        string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase)))
                         return HangUpResult.Disconnected;
-                    }
+                    if (after.Any(c => c.QueryError != 0 &&
+                        string.Equals(c.EntryName, connectionName, StringComparison.OrdinalIgnoreCase))) lastPollErr = -1;
                 }
                 Thread.Sleep(150);
             }
@@ -1240,6 +1351,14 @@ namespace YeLink
             return HangUpResult.StillConnected;
         }
 
+        internal static List<ActiveRasConn> SelectHangUpTargets(List<ActiveRasConn> connections, string name)
+        {
+            var targets = connections.Where(c => string.Equals(c.EntryName, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (targets.Any(c => c.QueryError != 0 || c.Handle == IntPtr.Zero))
+                throw new InvalidOperationException("无法确认目标 RAS 状态，已停止挂断。");
+            return targets;
+        }
+
         public static bool HangUp(string connectionName)
         {
             return HangUpDetailed(connectionName, 4000) == HangUpResult.Disconnected;
@@ -1247,7 +1366,7 @@ namespace YeLink
 
         public static RasDialOutcome Dial(string connectionName, string username, string password)
         {
-            string pbk = ResolvePhonebookPath(connectionName);
+            string pbk = ResolveUniquePppoePath(connectionName);
             if (string.IsNullOrEmpty(pbk))
             {
                 return new RasDialOutcome
@@ -1258,7 +1377,9 @@ namespace YeLink
                 };
             }
 
-            HangUpStale(connectionName);
+            RasDialOutcome staleFail;
+            if (!TryHangUpStaleForDial(connectionName, out staleFail))
+                return staleFail;
 
             var p = new RASDIALPARAMS
             {

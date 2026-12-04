@@ -176,7 +176,7 @@ namespace YeLink
                     string msg;
                     bool cfgChanged;
                     bool ok = ProxyRepairService.SyncProxyIntent(cfg, true, out msg, out cfgChanged);
-                    if (cfgChanged) _daemon.UpdateConfig(cfg);
+                    if (cfgChanged) _daemon.ReloadConfigFromDisk();
                     ShowBalloonSafe(ok ? "YeLink 代理同步" : "YeLink 代理同步失败", msg, !ok);
                 });
             });
@@ -207,7 +207,7 @@ namespace YeLink
             string tone;
             string tip;
             bool proxySyncOn = snap.Config != null && snap.Config.ProxySyncEnabled;
-            bool deadProxy = snap.ProxyDiag != null && snap.ProxyDiag.HasEffectiveSystemProxy && !snap.ProxyDiag.ProxyPortListening;
+            bool deadProxy = snap.ProxyDiag != null && snap.ProxyDiag.ProxyAllRoutesFailed;
             bool directResidual = !proxySyncOn && snap.ProxyDiag != null && snap.ProxyDiag.PppoeProxyEnabled;
             bool syncMismatch = proxySyncOn && snap.ProxyDiag != null && !snap.ProxyDiag.IsSynced;
             bool hasMojibake = proxySyncOn && snap.ProxyDiag != null && snap.ProxyDiag.MojibakeEntries != null && snap.ProxyDiag.MojibakeEntries.Count > 0;
@@ -442,80 +442,82 @@ namespace YeLink
                     break;
 
                 case "saveSettings":
-                    string oldConn = cfg.ConnectionName;
-                    if (!string.IsNullOrWhiteSpace(p.ConnectionName))
-                    {
-                        cfg.ConnectionName = p.ConnectionName.Trim();
-                        if (!string.Equals(oldConn, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            // 切换连接时重新校准来源依赖，不把旧连接的依赖标签错误挂在新连接上
-                            cfg.CredentialSourceEntry = "";
-                        }
-                    }
-                    if (p.AutoDialEnabled.HasValue) cfg.AutoDialEnabled = p.AutoDialEnabled.Value;
-                    if (p.ProxySyncEnabled.HasValue) cfg.ProxySyncEnabled = p.ProxySyncEnabled.Value;
-                    if (p.PhysicalAdapterName != null) cfg.PhysicalAdapterName = p.PhysicalAdapterName.Trim();
-                    if (p.SkipWhenOtherPhysicalInternet.HasValue) cfg.SkipWhenOtherPhysicalInternet = p.SkipWhenOtherPhysicalInternet.Value;
-                    if (p.AutostartDelaySeconds.HasValue) cfg.AutostartDelaySeconds = p.AutostartDelaySeconds.Value;
-                    if (!string.IsNullOrWhiteSpace(p.BootMode)) cfg.BootMode = (p.BootMode == "daemon") ? "daemon" : "oneshot";
-                    if (p.MinimizeToTray.HasValue) cfg.MinimizeToTray = p.MinimizeToTray.Value;
-                    if (p.AutoRescueDeadProxy.HasValue) cfg.AutoRescueDeadProxy = p.AutoRescueDeadProxy.Value;
-                    if (p.ClearProxyClient.HasValue && p.ClearProxyClient.Value) cfg.ProxyClientPath = "";
-                    else if (p.ProxyClientPath != null) cfg.ProxyClientPath = p.ProxyClientPath.Trim();
-
                     bool savedNewCred = false;
                     string rasCredWarn = "";
-                    if (p.Username != null || p.Password != null)
+                    cfg = _daemon.UpdateConfig(latest =>
                     {
-                        string u = (p.Username ?? "").Trim();
-                        string pass = p.Password ?? "";
-                        if (string.IsNullOrWhiteSpace(u))
+                        string oldConn = latest.ConnectionName;
+                        if (!string.IsNullOrWhiteSpace(p.ConnectionName))
                         {
-                            throw new InvalidOperationException("宽带账号不能为空；若想删除已保存凭据请点击「清除凭据」。");
-                        }
-                        if (!string.IsNullOrEmpty(pass))
-                        {
-                            CredentialService.SaveForConnection(cfg.ConnectionName, u, pass);
-                            int rasErr;
-                            bool rasOk = RasEngine.SetWindowsSavedCredential(cfg.ConnectionName, u, pass, out rasErr);
-                            if (!rasOk)
+                            latest.ConnectionName = p.ConnectionName.Trim();
+                            if (!string.Equals(oldConn, latest.ConnectionName, StringComparison.OrdinalIgnoreCase))
                             {
-                                AppLogger.Warn("DPAPI 独立凭据已保存，但同步写入 Windows RAS 凭据失败（错误 " + rasErr + "）。");
-                                rasCredWarn = "（提示：Windows 系统拨号面板凭据同步失败，错误码 " + rasErr + "，不影响 YeLink 自动拨号）";
+                                // 切换连接时重新校准来源依赖，不把旧连接的依赖标签错误挂在新连接上
+                                latest.CredentialSourceEntry = "";
                             }
-                            cfg.UseWindowsSavedCredential = false;
-                            cfg.CredentialSourceEntry = "";
-                            savedNewCred = true;
                         }
-                        else
+                        if (p.AutoDialEnabled.HasValue) latest.AutoDialEnabled = p.AutoDialEnabled.Value;
+                        if (p.ProxySyncEnabled.HasValue) latest.ProxySyncEnabled = p.ProxySyncEnabled.Value;
+                        if (p.PhysicalAdapterName != null) latest.PhysicalAdapterName = p.PhysicalAdapterName.Trim();
+                        if (p.SkipWhenOtherPhysicalInternet.HasValue) latest.SkipWhenOtherPhysicalInternet = p.SkipWhenOtherPhysicalInternet.Value;
+                        if (p.AutostartDelaySeconds.HasValue) latest.AutostartDelaySeconds = p.AutostartDelaySeconds.Value;
+                        if (!string.IsNullOrWhiteSpace(p.BootMode)) latest.BootMode = (p.BootMode == "daemon") ? "daemon" : "oneshot";
+                        if (p.MinimizeToTray.HasValue) latest.MinimizeToTray = p.MinimizeToTray.Value;
+                        if (p.AutoRescueDeadProxy.HasValue) latest.AutoRescueDeadProxy = p.AutoRescueDeadProxy.Value;
+                        if (p.ClearProxyClient.HasValue && p.ClearProxyClient.Value) latest.ProxyClientPath = "";
+                        else if (p.ProxyClientPath != null) latest.ProxyClientPath = p.ProxyClientPath.Trim();
+
+                        if (p.Username != null || p.Password != null)
                         {
-                            var existingRes = CredentialService.LoadForConnectionDetailed(cfg.ConnectionName);
-                            if (existingRes.Status == CredentialReadStatus.Unreadable)
+                            string u = (p.Username ?? "").Trim();
+                            string pass = p.Password ?? "";
+                            if (string.IsNullOrWhiteSpace(u))
                             {
-                                throw new InvalidOperationException(existingRes.ErrorMessage);
+                                throw new InvalidOperationException("宽带账号不能为空；若想删除已保存凭据请点击「清除凭据」。");
                             }
-                            var existing = existingRes.Record;
-                            if (existing != null && string.Equals(existing.Username, u, StringComparison.OrdinalIgnoreCase))
+                            if (!string.IsNullOrEmpty(pass))
                             {
-                                CredentialService.SaveForConnection(cfg.ConnectionName, u, existing.Password);
-                                cfg.UseWindowsSavedCredential = false;
-                                cfg.CredentialSourceEntry = "";
+                                CredentialService.SaveForConnection(latest.ConnectionName, u, pass);
+                                int rasErr;
+                                bool rasOk = RasEngine.SetWindowsSavedCredential(latest.ConnectionName, u, pass, out rasErr);
+                                if (rasOk) rasCredWarn = "（Windows 系统拨号凭据同步成功）";
+                                else
+                                {
+                                    AppLogger.Warn("DPAPI 独立凭据已保存，但同步写入 Windows RAS 凭据失败（错误 " + rasErr + "）。");
+                                    rasCredWarn = "（提示：Windows 系统拨号面板凭据同步失败，错误码 " + rasErr + "，不影响 YeLink 自动拨号）";
+                                }
+                                latest.UseWindowsSavedCredential = false;
+                                latest.CredentialSourceEntry = "";
                                 savedNewCred = true;
                             }
                             else
                             {
-                                throw new InvalidOperationException("首次保存、更换账号或将系统托管凭据转为独立凭据时，请输入一次宽带密码。");
+                                var existingRes = CredentialService.LoadForConnectionDetailed(latest.ConnectionName);
+                                if (existingRes.Status == CredentialReadStatus.Unreadable)
+                                {
+                                    throw new InvalidOperationException(existingRes.ErrorMessage);
+                                }
+                                var existing = existingRes.Record;
+                                if (existing != null && string.Equals(existing.Username, u, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    CredentialService.SaveForConnection(latest.ConnectionName, u, existing.Password);
+                                    latest.UseWindowsSavedCredential = false;
+                                    latest.CredentialSourceEntry = "";
+                                    savedNewCred = true;
+                                }
+                                else
+                                {
+                                    throw new InvalidOperationException("首次保存、更换账号或将系统托管凭据转为独立凭据时，请输入一次宽带密码。");
+                                }
                             }
                         }
-                    }
 
-                    if (p.AutostartEnabled.HasValue && p.AutostartEnabled.Value)
-                    {
-                        if (!_daemon.HasEffectiveCredential(cfg))
-                            throw new InvalidOperationException("请先保存宽带账号密码或一键读取凭据，再开启开机直连。");
-                    }
-
-                    _daemon.UpdateConfig(cfg);
+                        if (p.AutostartEnabled.HasValue && p.AutostartEnabled.Value)
+                        {
+                            if (!_daemon.HasEffectiveCredential(latest))
+                                throw new InvalidOperationException("请先保存宽带账号密码或一键读取凭据，再开启开机直连。");
+                        }
+                    });
 
                     string policyNote = "";
                     if (p.ProxySyncEnabled.HasValue && !string.IsNullOrWhiteSpace(cfg.ConnectionName))
@@ -550,9 +552,14 @@ namespace YeLink
 
                 case "clearCredential":
                     CredentialService.DeleteForConnection(cfg.ConnectionName);
-                    cfg.UseWindowsSavedCredential = false;
-                    cfg.CredentialSourceEntry = "";
-                    _daemon.UpdateConfig(cfg);
+                    _daemon.UpdateConfig(latest =>
+                    {
+                        if (string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            latest.UseWindowsSavedCredential = false;
+                            latest.CredentialSourceEntry = "";
+                        }
+                    });
                     msg = "已清除宽带「" + cfg.ConnectionName + "」在 YeLink 中保存的凭据。";
                     break;
 
@@ -569,10 +576,12 @@ namespace YeLink
                 case "createBroadband":
                     string newName = string.IsNullOrWhiteSpace(p.TargetConnection) ? "Broadband" : p.TargetConnection.Trim();
                     RasEngine.CreateStandardBroadbandEntry(newName);
-                    cfg.ConnectionName = newName;
-                    cfg.UseWindowsSavedCredential = false;
-                    cfg.CredentialSourceEntry = "";
-                    _daemon.UpdateConfig(cfg);
+                    _daemon.UpdateConfig(latest =>
+                    {
+                        latest.ConnectionName = newName;
+                        latest.UseWindowsSavedCredential = false;
+                        latest.CredentialSourceEntry = "";
+                    });
                     msg = "已新建独立英文宽带「" + newName + "」，请补填一次账号密码保存即可拨号。";
                     break;
 
@@ -630,8 +639,7 @@ namespace YeLink
                     }
                     else
                     {
-                        cfg.ProxyClientPath = picked;
-                        _daemon.UpdateConfig(cfg);
+                        _daemon.UpdateConfig(latest => latest.ProxyClientPath = picked);
                         msg = "已关联代理客户端：" + Path.GetFileName(picked);
                     }
                     break;
@@ -666,7 +674,7 @@ namespace YeLink
                         string sMsg;
                         bool sCfgChanged;
                         ProxyRepairService.SyncProxyIntent(cfg, true, out sMsg, out sCfgChanged);
-                        if (sCfgChanged) _daemon.UpdateConfig(cfg);
+                        if (sCfgChanged) _daemon.ReloadConfigFromDisk();
                         msg = "已启动 " + Path.GetFileName(cfg.ProxyClientPath) + "：" + sMsg;
                     }
                     break;
@@ -691,7 +699,7 @@ namespace YeLink
                     bool syncCfgChanged;
                     if (!ProxyRepairService.SyncProxyIntent(cfg, true, out syncDetail, out syncCfgChanged))
                         throw new InvalidOperationException(syncDetail);
-                    if (syncCfgChanged) _daemon.UpdateConfig(cfg);
+                    if (syncCfgChanged) _daemon.ReloadConfigFromDisk();
                     msg = syncDetail;
                     break;
 
@@ -722,7 +730,7 @@ namespace YeLink
                     bool needPwd;
                     string detUser;
                     msg = ProxyRepairService.MigrateChineseToEnglish(src, dst, cfg, out needPwd, out detUser);
-                    _daemon.UpdateConfig(cfg);
+                    _daemon.ReloadConfigFromDisk();
                     if (needPwd) needPwdUser = detUser ?? "";
                     break;
 
@@ -732,8 +740,7 @@ namespace YeLink
                     break;
 
                 case "setTheme":
-                    cfg.Theme = (p.Theme == "dark") ? "dark" : "light";
-                    _daemon.UpdateConfig(cfg);
+                    cfg = _daemon.UpdateConfig(latest => latest.Theme = (p.Theme == "dark") ? "dark" : "light");
                     BeginInvoke(new Action(delegate { ApplyNativeTheme(cfg.Theme == "dark"); }));
                     msg = "";
                     break;
@@ -761,7 +768,7 @@ namespace YeLink
                         var asciiPick = availPppoe.Find(e => !e.HasNonAscii);
                         freshCfg.ConnectionName = (asciiPick ?? availPppoe[0]).Name;
                     }
-                    _daemon.UpdateConfig(freshCfg);
+                    _daemon.ResetConfig(freshCfg);
                     forceRefreshAutostart = true;
                     AppLogger.Info("用户执行了一键重置软件配置（已保留系统宽带连接与历史备份）。");
                     msg = "已重置 YeLink 自身配置与已存凭据（未删除系统宽带和备份），请重新绑定账号。";

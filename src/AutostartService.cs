@@ -1,6 +1,10 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Xml;
 using System.Security.Principal;
 using System.Text;
 
@@ -83,20 +87,24 @@ namespace YeLink
             pathMismatch = false;
             commandPath = "";
 
-            string xml = RunSchtasks("/Query /TN \"" + AppMeta.TaskName + "\" /XML");
-            if (string.IsNullOrEmpty(xml)) return;
-
-            string delay = ExtractTag(xml, "Delay");
-            string enabled = ExtractTag(xml, "Enabled");
-            string args = ExtractTag(xml, "Arguments");
-            string rawCmd = ExtractTag(xml, "Command");
-            commandPath = (rawCmd ?? "").Trim().Trim('"');
-
-            if (string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase))
+            TaskDefinition definition;
+            string error;
+            var status = QueryTask(AppMeta.TaskName, out definition, out error);
+            if (status == TaskQueryResult.Missing) return;
+            if (status == TaskQueryResult.Failed)
             {
-                detail = "计划任务已禁用";
+                detail = "无法查询开机计划任务：" + error;
                 return;
             }
+
+            commandPath = definition.Command;
+            if (!definition.Enabled)
+            {
+                detail = "计划任务或登录触发器已禁用";
+                return;
+            }
+            string delay = definition.Delay;
+            string args = definition.Arguments;
 
             installed = true;
             if (!string.IsNullOrWhiteSpace(currentExePath))
@@ -132,15 +140,10 @@ namespace YeLink
 
         public static string DetectConflictingDialer()
         {
-            string xml = RunSchtasks("/Query /TN \"AutoDialer-Broadband\" /XML");
-            if (!string.IsNullOrEmpty(xml))
-            {
-                string enabled = ExtractTag(xml, "Enabled");
-                if (!string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase))
-                {
-                    return "检测到本机仍在启用旧版拨号计划任务（AutoDialer-Broadband），启用 YeLink 开机自启前建议先停掉旧任务，避免双程序同时抢拨。";
-                }
-            }
+            TaskDefinition definition;
+            string error;
+            if (QueryTask("AutoDialer-Broadband", out definition, out error) == TaskQueryResult.Found && definition.Enabled)
+                return "检测到本机仍在启用旧版拨号计划任务（AutoDialer-Broadband），启用 YeLink 开机自启前建议先停掉旧任务，避免双程序同时抢拨。";
             return "";
         }
 
@@ -212,19 +215,17 @@ namespace YeLink
             int code = RunSchtasksFull("/Delete /TN \"" + AppMeta.TaskName + "\" /F", out err);
             InvalidateCache();
 
-            bool stillInstalled;
-            string detail;
-            bool mismatch;
-            string cmdPath;
-            Inspect(null, out stillInstalled, out detail, out mismatch, out cmdPath);
-
-            if (code == 0 || !stillInstalled)
+            TaskDefinition definition;
+            string queryError;
+            var status = code == 0 ? TaskQueryResult.Missing : QueryTask(AppMeta.TaskName, out definition, out queryError);
+            if (status == TaskQueryResult.Missing)
             {
                 AppLogger.Info("已取消开机自启任务 " + AppMeta.TaskName + "。");
                 return true;
             }
-
-            string failMsg = "取消开机自启任务失败（退出码 " + code + "）：" + (string.IsNullOrWhiteSpace(err) ? "计划任务仍存在" : err.Trim());
+            string failMsg = "取消开机自启任务失败（退出码 " + code + "）：" +
+                (status == TaskQueryResult.Failed ? "无法确认任务是否已删除" : "计划任务仍存在") +
+                (string.IsNullOrWhiteSpace(err) ? "" : "。详情：" + err.Trim());
             AppLogger.Error(failMsg);
             throw new InvalidOperationException(failMsg);
         }
@@ -300,14 +301,6 @@ namespace YeLink
             return repairedAny;
         }
 
-        private static string RunSchtasks(string args)
-        {
-            string err;
-            string outText;
-            int code = RunSchtasksFull(args, out err, out outText);
-            return code == 0 ? outText : "";
-        }
-
         private static int RunSchtasksFull(string args, out string err)
         {
             string dummy;
@@ -350,15 +343,79 @@ namespace YeLink
             }
         }
 
-        private static string ExtractTag(string xml, string tag)
+        internal sealed class TaskDefinition
         {
-            string open = "<" + tag + ">";
-            string close = "</" + tag + ">";
-            int a = xml.IndexOf(open, StringComparison.OrdinalIgnoreCase);
-            if (a < 0) return "";
-            a += open.Length;
-            int b = xml.IndexOf(close, a, StringComparison.OrdinalIgnoreCase);
-            return b > a ? xml.Substring(a, b - a).Trim() : "";
+            public bool Enabled;
+            public string Delay;
+            public string Arguments;
+            public string Command;
+        }
+
+        private enum TaskQueryResult { Found, Missing, Failed }
+
+        private static TaskQueryResult QueryTask(string name, out TaskDefinition definition, out string error)
+        {
+            definition = null;
+            error = "";
+            object service = null, folder = null, task = null;
+            bool lookingUpTask = false;
+            try
+            {
+                var schedulerType = Type.GetTypeFromProgID("Schedule.Service", true);
+                service = Activator.CreateInstance(schedulerType);
+                schedulerType.InvokeMember("Connect", BindingFlags.InvokeMethod | BindingFlags.OptionalParamBinding, null, service,
+                    new object[] { Type.Missing, Type.Missing, Type.Missing, Type.Missing });
+                folder = schedulerType.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { @"\" });
+                lookingUpTask = true;
+                task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { name });
+                lookingUpTask = false;
+                string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
+                definition = ParseTaskDefinition(xml);
+                return TaskQueryResult.Found;
+            }
+            catch (Exception ex)
+            {
+                int code = Marshal.GetHRForException(ex.GetBaseException());
+                if (lookingUpTask && code == unchecked((int)0x80070002)) return TaskQueryResult.Missing;
+                error = "错误 0x" + code.ToString("X8");
+                return TaskQueryResult.Failed;
+            }
+            finally
+            {
+                foreach (object item in new[] { task, folder, service })
+                    if (item != null && Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+            }
+        }
+
+        internal static TaskDefinition ParseTaskDefinition(string xml)
+        {
+            var document = new XmlDocument { XmlResolver = null };
+            using (var reader = XmlReader.Create(new StringReader(xml),
+                new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
+                document.Load(reader);
+            var namespaces = new XmlNamespaceManager(document.NameTable);
+            namespaces.AddNamespace("t", "http://schemas.microsoft.com/windows/2004/02/mit/task");
+            var task = document.SelectSingleNode("/t:Task", namespaces);
+            if (task == null) throw new InvalidDataException("计划任务 XML 格式无效。");
+            var triggers = task.SelectNodes("t:Triggers/t:LogonTrigger", namespaces).Cast<XmlNode>();
+            var trigger = triggers.FirstOrDefault(n => IsEnabled(n.SelectSingleNode("t:Enabled", namespaces)));
+            return new TaskDefinition
+            {
+                Enabled = IsEnabled(task.SelectSingleNode("t:Settings/t:Enabled", namespaces)) && trigger != null,
+                Delay = trigger == null ? "" : NodeText(trigger.SelectSingleNode("t:Delay", namespaces)),
+                Arguments = NodeText(task.SelectSingleNode("t:Actions/t:Exec/t:Arguments", namespaces)),
+                Command = NodeText(task.SelectSingleNode("t:Actions/t:Exec/t:Command", namespaces)).Trim('"')
+            };
+        }
+
+        private static bool IsEnabled(XmlNode node)
+        {
+            return node == null || XmlConvert.ToBoolean(NodeText(node));
+        }
+
+        private static string NodeText(XmlNode node)
+        {
+            return node == null ? "" : node.InnerText.Trim();
         }
 
         private static string EscapeXml(string s)

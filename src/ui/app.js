@@ -190,7 +190,7 @@
     const px = s.proxyDiag || {};
     const proxySyncOn = !!cfg.proxySyncEnabled;
     const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
-    const deadProxy = hasSysProxy && !px.proxyPortListening;
+    const deadProxy = !!px.proxyAllRoutesFailed;
     const directResidual = !proxySyncOn && !!px.pppoeProxyEnabled;
     const hasProxyIssue = deadProxy || directResidual || (proxySyncOn && (
       !px.isSynced ||
@@ -210,7 +210,7 @@
     const px = s.proxyDiag;
     const proxySyncOn = !!cfg.proxySyncEnabled;
     const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
-    const deadProxy = hasSysProxy && !px.proxyPortListening;
+    const deadProxy = !!px.proxyAllRoutesFailed;
     const directResidual = !proxySyncOn && !!px.pppoeProxyEnabled;
     const sysProxyLabel = px.systemProxyEnabled
       ? (px.systemProxyServer || "系统代理")
@@ -476,15 +476,15 @@
   function renderProxy(s) {
     const px = s.proxyDiag;
     const hasSysProxy = !!px.hasEffectiveSystemProxy || !!px.systemProxyEnabled || !!px.systemAutoConfigUrl;
-    const deadProxy = hasSysProxy && !px.proxyPortListening;
+    const deadProxy = !!px.proxyAllRoutesFailed;
 
     $("cmp-conn-name").textContent = s.config.connectionName || "Broadband";
     if (px.systemProxyEnabled && px.systemProxyServer) {
       $("cmp-sys-server").textContent = px.systemProxyServer;
-      $("cmp-sys-meta").textContent = px.proxyPortListening ? "端口监听正常" : "端口未监听（死代理）";
+      $("cmp-sys-meta").textContent = deadProxy ? "代理路径均未监听" : px.proxySomeRoutesFailed ? "部分协议端口未监听" : px.proxyPortListening ? "已检测到监听端口" : "尚未验证代理路径";
     } else if (px.systemAutoConfigUrl) {
       $("cmp-sys-server").textContent = "PAC 脚本";
-      $("cmp-sys-meta").textContent = (px.proxyPortListening ? "PAC 生效 · " : "PAC 未监听 · ") + px.systemAutoConfigUrl;
+      $("cmp-sys-meta").textContent = (px.proxyPortListening ? "本机 PAC 端口已监听 · " : deadProxy ? "本机 PAC 端口未监听 · " : "PAC 尚未实测 · ") + px.systemAutoConfigUrl;
     } else {
       $("cmp-sys-server").textContent = "直连";
       $("cmp-sys-meta").textContent = "未开启系统代理";
@@ -1068,7 +1068,7 @@
 
   function getPreviewSnapshot() {
     return {
-      version: "1.6.1",
+      version: "1.6.2",
       config: {
         connectionName: "Broadband",
         autoDialEnabled: true,
@@ -1128,7 +1128,7 @@
       conflictingDialer: "",
       daemonState: "在线守护中",
       logs: [
-        { time: "16:00:12", level: "INFO", message: "YeLink v1.6.1 启动，检测到 Broadband 已在线（独立凭据 · 本地宽带直连）。" }
+        { time: "16:00:12", level: "INFO", message: "YeLink v1.6.2 启动，检测到 Broadband 已在线（独立凭据 · 本地宽带直连）。" }
       ]
     };
   }

@@ -123,7 +123,7 @@ namespace YeLink
         /// - 严格区分 NotFound（文件不存在，允许首次升级迁移）与 Unreadable（文件存在但无法解密/已损坏，禁止回退旧凭据）。
         /// - 迁移旧版 credential.dat 时校验其记录的连接名，不得把属于连接 A 的旧账号套用到连接 B。
         /// </summary>
-        public static CredentialLoadResult LoadForConnectionDetailed(string connectionName, string overrideV2Path = null, string overrideLegacyPath = null)
+        public static CredentialLoadResult LoadForConnectionDetailed(string connectionName, string overrideV2Path = null, string overrideLegacyPath = null, bool promoteLegacy = true, bool allowUnboundLegacy = true)
         {
             string v2Path = overrideV2Path ?? AppMeta.SecretPathV2;
             string legacyPath = overrideLegacyPath ?? (overrideV2Path == null ? AppMeta.SecretPath : null);
@@ -220,6 +220,8 @@ namespace YeLink
                         }
 
                         // 若旧凭据显式记录了连接名，绝不得强行绑定到另一个不同连接名
+                        if (!allowUnboundLegacy && string.IsNullOrEmpty(legacyConn))
+                            return new CredentialLoadResult { Status = CredentialReadStatus.NotFound, ErrorMessage = "" };
                         string targetBindConn = !string.IsNullOrEmpty(legacyConn) ? legacyConn : conn;
                         var migrated = new CredentialRecord
                         {
@@ -230,7 +232,7 @@ namespace YeLink
                             UpdatedAt = legacy.UpdatedAt ?? DateTime.Now.ToString("o")
                         };
 
-                        if (!string.IsNullOrEmpty(targetBindConn))
+                        if (promoteLegacy && !string.IsNullOrEmpty(targetBindConn))
                         {
                             try
                             {
@@ -374,10 +376,18 @@ namespace YeLink
             {
                 if (string.IsNullOrEmpty(conn))
                 {
-                    try { if (File.Exists(v2Path)) File.Delete(v2Path); }
-                    catch (Exception ex) { AppLogger.Warn("删除 credentials_v2.dat 失败：" + ex.Message); }
-                    try { if (!string.IsNullOrEmpty(legacyPath) && File.Exists(legacyPath)) File.Delete(legacyPath); }
-                    catch (Exception ex) { AppLogger.Warn("删除旧版 credential.dat 失败：" + ex.Message); }
+                    var failures = new List<string>();
+                    foreach (string path in new[] { v2Path, legacyPath }.Where(p => !string.IsNullOrWhiteSpace(p)))
+                    {
+                        foreach (string owned in new[] { path, FileSafe.BackupPath(path) })
+                        {
+                            try { File.Delete(owned); }
+                            catch (DirectoryNotFoundException) { }
+                            catch (Exception ex) { failures.Add(Path.GetFileName(owned) + "（" + ex.GetType().Name + "）"); }
+                        }
+                    }
+                    if (failures.Count > 0)
+                        throw new IOException("部分 YeLink 凭据文件未删除：" + string.Join("、", failures));
                     return;
                 }
 
