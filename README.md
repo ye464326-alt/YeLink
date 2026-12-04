@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v1.7.0-0d9468?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v1.8.0-32ade6?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" />
   <img alt="Zero SDK" src="https://img.shields.io/badge/build-.NET%20Framework%204%20%7C%20WebView2-1e293b?style=flat-square" />
@@ -25,11 +25,11 @@
   <tr>
     <td width="50%" align="center" valign="top">
       <img src="docs/images/01_home_light.png" alt="主页（浅色）" /><br />
-      <sub>主页 · 本地直连、开机模式与连接统计（浅色）</sub>
+      <sub>主页 · 开机直连与连接统计（浅色）</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/images/04_home_dark.png" alt="主页（深色）" /><br />
-      <sub>主页 · 本地直连与连接统计（深色）</sub>
+      <sub>主页 · 开机直连与连接统计（深色）</sub>
     </td>
   </tr>
   <tr>
@@ -56,9 +56,16 @@
 
 ---
 
-## 核心功能（v1.7.0）
+## 核心功能（v1.8.0）
 
-### v1.7.0 新增与改进
+### v1.8.0 新增与改进
+
+- 重构界面布局。导航居中悬浮，主页以信号条显示连接状态，控制项和设置项按整行排列。保留原有功能和键盘操作。
+- 状态灯、信号条、开启的开关与托盘在线圆点统一使用浅蓝色，适配浅色和深色主题。
+- 重绘应用图标，提供 `assets/yelink.svg`、`assets/yelink_512.png` 和 7 档尺寸的 `assets/yelink.ico`。
+- 拨号、凭据隔离、代理同步和备份恢复沿用 v1.7.0 的实现，默认保持本地宽带直连。
+
+### 日常使用与诊断
 
 - **夜间静默免打扰**默认关闭，可设定跨午夜的时段。时段内跳过自动开机拨号并暂停自动重拨。启用自动解除 691 暂停后，静默结束时恢复重拨检测。休眠唤醒时，曾成功连接且距上次认证失败已满 15 分钟也会触发恢复检查。
 - **连接统计与运行日志**在主页显示本次在线时长及今日重连、掉线次数，统计独立存储并同步呈现在脱敏诊断卡。运行日志支持按级别筛选、搜索和复制。
@@ -91,7 +98,7 @@
 ## 快速上手
 
 ### 1. 下载便携包
-前往右侧 **Releases** 页面下载最新版 `YeLink-v1.7.0-win64.zip`，解压到固定文件夹，双击 `YeLink.exe` 运行。
+前往右侧 **Releases** 页面下载最新版 `YeLink-v1.8.0-win64.zip`，解压到固定文件夹，双击 `YeLink.exe` 运行。
 
 > 开源软件未购买商业代码签名，Windows SmartScreen 首次弹窗时点「更多信息 → 仍要运行」即可，也可以按文末方法在本地自行编译。
 

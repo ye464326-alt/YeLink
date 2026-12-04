@@ -1361,7 +1361,7 @@
 
   function getPreviewSnapshot() {
     return {
-      version: "1.7.0",
+      version: "1.8.0",
       config: {
         connectionName: "Broadband",
         autoDialEnabled: true,
@@ -1439,7 +1439,7 @@
           hasConfig: true, hasProxy: true, hasPhonebook: true, restorableLatest: true, restorablePhonebook: true, sizeBytes: 18400 }
       ],
       logs: [
-        { time: "16:00:12", level: "INFO", message: "YeLink v1.7.0 启动，检测到 Broadband 已在线。" },
+        { time: "16:00:12", level: "INFO", message: "YeLink v1.8.0 启动，检测到 Broadband 已在线。" },
         { time: "14:36:10", level: "WARN", message: "检测到宽带掉线，准备重新连接。" },
         { time: "14:36:02", level: "ERROR", message: "拨号认证失败（691），已进入重试冷却。" }
       ]
