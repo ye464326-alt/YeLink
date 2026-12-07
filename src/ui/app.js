@@ -532,12 +532,12 @@
       $("node-proxy-sub").textContent = "端口未监听";
     } else if (!proxySyncOn) {
       thirdOk = !directResidual;
-      $("led-proxy").className = "node-led " + (!ras.connected ? "" : (thirdOk ? "ok" : "warn"));
+      $("led-proxy").className = "node-led " + (!connected ? "" : (thirdOk ? "ok" : "warn"));
       $("node-proxy-val").textContent = thirdOk ? "本地直连" : "残留代理";
-      $("node-proxy-sub").textContent = thirdOk ? (ras.connected ? "不走代理 · 直接上网" : "待拨号后直连") : "点击恢复直连";
+      $("node-proxy-sub").textContent = thirdOk ? (connected ? "不走代理 · 直接上网" : "待拨号后直连") : "点击恢复直连";
     } else {
       thirdOk = px.isSynced && (!px.mojibakeEntries || px.mojibakeEntries.length === 0);
-      $("led-proxy").className = "node-led " + (!ras.connected ? "" : (thirdOk ? "ok" : "warn"));
+      $("led-proxy").className = "node-led " + (!connected ? "" : (thirdOk ? "ok" : "warn"));
       $("node-proxy-val").textContent = hasSysProxy ? sysProxyLabel : "直连";
       $("node-proxy-sub").textContent = px.isSynced ? "已同步" : "未同步到宽带";
     }
