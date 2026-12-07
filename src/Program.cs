@@ -348,6 +348,7 @@ namespace YeLink
             {
                 if (!QualityRegression.Run(tmp)) return 1;
                 if (!CoreV17Regression.Run(tmp)) return 1;
+                if (!V181StabilityRegression.RunAll()) return 1;
 
                 // 2. Mojibake detection regression test (F-07: empty set MUST return false; orphan Chinese separated from confirmed mojibake)
                 var valid = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Broadband" };

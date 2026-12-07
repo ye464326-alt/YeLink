@@ -25,6 +25,7 @@ namespace YeLink
         private string _lastTrayTone = "";
 
         private readonly DaemonCoordinator _daemon;
+        private readonly RpcLifecycleGuard _rpc = new RpcLifecycleGuard();
         private readonly bool _startHidden;
         private WebView2 _webView;
         private NotifyIcon _trayIcon;
@@ -193,8 +194,13 @@ namespace YeLink
 
         private void RunTrayAction(string action)
         {
+            if (action == "getSnapshot")
+            {
+                PushSnapshotToUi(true);
+                return;
+            }
             string exePath = Application.ExecutablePath;
-            Task.Factory.StartNew(() => HandleRpc(new RpcRequest { Action = action }, exePath)).ContinueWith(t =>
+            StartRpc(new RpcRequest { Action = action }, exePath).ContinueWith(t =>
             {
                 if (IsDisposed) return;
                 if (t.IsFaulted)
@@ -211,6 +217,17 @@ namespace YeLink
                 }
                 PushSnapshotToUi(true);
             }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        internal static string GetTrayDialAction(AppSnapshot snap, out string label, out string tone)
+        {
+            bool queryFailed = snap.RasStatus != null && snap.RasStatus.QueryFailed;
+            bool connected = snap.RasStatus != null && snap.RasStatus.Connected && !queryFailed;
+            tone = queryFailed ? "warn" : null;
+            if (snap.IsDialing) { label = "取消拨号"; return "disconnectNow"; }
+            if (queryFailed) { label = "重新检测状态"; return "getSnapshot"; }
+            label = connected ? "断开宽带" : "立即拨号";
+            return connected ? "disconnectNow" : "dialNow";
         }
 
         private void UpdateTrayAppearance(AppSnapshot snap)
@@ -230,14 +247,20 @@ namespace YeLink
             bool hasMojibake = proxySyncOn && snap.ProxyDiag != null && snap.ProxyDiag.MojibakeEntries != null && snap.ProxyDiag.MojibakeEntries.Count > 0;
 
             bool connected = snap.RasStatus != null && snap.RasStatus.Connected && !snap.RasStatus.QueryFailed;
-            _trayDialAction = connected || snap.IsDialing ? "disconnectNow" : "dialNow";
-            _trayDialItem.Text = snap.IsDialing ? "取消拨号" : connected ? "断开宽带" : "立即拨号";
+            string dialLabel, rasTone;
+            _trayDialAction = GetTrayDialAction(snap, out dialLabel, out rasTone);
+            _trayDialItem.Text = dialLabel;
             _trayPauseItem.Text = snap.ManualPauseActive ? "恢复自动重连" : "暂停自动重连";
             _trayStatusItem.Text = "状态：" + (snap.IsDialing ? "正在拨号…" :
-                deadProxy ? "检测到死代理" : string.IsNullOrEmpty(snap.DaemonState) ?
+                rasTone != null ? "RAS 状态不可读" : deadProxy ? "检测到死代理" : string.IsNullOrEmpty(snap.DaemonState) ?
                 (connected ? "宽带在线" : "宽带未连接") : snap.DaemonState);
 
-            if (deadProxy)
+            if (rasTone != null)
+            {
+                tone = rasTone;
+                tip = snap.IsDialing ? "YeLink · 正在拨号，RAS 状态不可读" : "YeLink · RAS 状态不可读，点击重新检测";
+            }
+            else if (deadProxy)
             {
                 tone = "warn";
                 tip = "检测到死代理，右键托盘恢复直连或双击打开主界面";
@@ -394,7 +417,24 @@ namespace YeLink
             }
             if (req == null || string.IsNullOrEmpty(req.Action)) return;
 
-            // F-15：需要在 UI 线程弹出的文件选择器直接在当前 UI 线程执行，彻底消除线程池同步 Invoke 死锁与 Dispose 崩溃隐患
+            string exePath = Application.ExecutablePath;
+            StartRpc(req, exePath).ContinueWith(t =>
+            {
+                if (IsDisposed || !_webReady) return;
+                PostRpcResponse(req, exePath, t);
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        private Task<RpcResponse> StartRpc(RpcRequest req, string exePath)
+        {
+            if (req.Action == "getOperationStatus")
+                return Task.FromResult(_rpc.GetStatus(req.Id, req.Payload == null ? null : req.Payload.OperationId));
+
+            var groups = RpcLifecycleGuard.ConflictGroups(req.Action);
+            var existing = _rpc.Begin(req, groups);
+            if (existing != null) return Task.FromResult(existing);
+
+            // The file picker stays on the UI thread, after the operation has been reserved.
             if (req.Action == "pickProxyClient")
             {
                 string picked = null;
@@ -419,48 +459,59 @@ namespace YeLink
                 req.Payload.ProxyClientPath = picked ?? "";
             }
 
-            string exePath = Application.ExecutablePath;
-            Task.Factory.StartNew(() => HandleRpc(req, exePath)).ContinueWith(t =>
+            return Task.Run(() => _rpc.Execute(req, groups, delegate
             {
-                if (IsDisposed || !_webReady) return;
-                RpcResponse resp;
-                if (t.IsFaulted)
+                try { return HandleRpc(req, exePath); }
+                catch (Exception ex)
                 {
-                    Exception ex = t.Exception != null ? t.Exception.GetBaseException() : new Exception("操作失败");
-                    resp = new RpcResponse
-                    {
-                        Id = req.Id,
-                        Ok = false,
-                        Message = ex.Message,
-                        Snapshot = _daemon.BuildSnapshot(exePath, false)
-                    };
+                    if (groups.Length == 0) throw;
+                    var failure = new RpcResponse { Ok = false, Message = ex.Message };
+                    try { failure.Snapshot = _daemon.BuildSnapshot(exePath, false); }
+                    catch (Exception snapshotError) { AppLogger.Warn("无法刷新操作后的状态：" + snapshotError.Message); }
+                    return failure;
                 }
-                else
-                {
-                    resp = t.Result;
-                }
+            }));
+        }
 
-                // F-15：剪贴板操作在 UI 线程续体直接完成，不阻塞线程池线程
-                if (req.Action == "copyDiagnosticCard" && resp != null && resp.Ok && !string.IsNullOrEmpty(resp.Text))
+        private void PostRpcResponse(RpcRequest req, string exePath, Task<RpcResponse> t)
+        {
+            RpcResponse resp;
+            if (t.IsFaulted)
+            {
+                Exception ex = t.Exception != null ? t.Exception.GetBaseException() : new Exception("操作失败");
+                resp = new RpcResponse
                 {
-                    try
-                    {
-                        Clipboard.SetText(resp.Text);
-                    }
-                    catch (Exception clipEx)
-                    {
-                        AppLogger.Warn("写入系统剪贴板失败：" + clipEx.Message);
-                        resp.Ok = false;
-                        resp.Message = "已生成诊断卡，但写入剪贴板失败：" + clipEx.Message;
-                    }
-                }
+                    Id = req.Id,
+                    Ok = false,
+                    Message = ex.Message,
+                    Snapshot = _daemon.BuildSnapshot(exePath, false)
+                };
+            }
+            else
+            {
+                resp = t.Result;
+            }
 
-                if (resp != null && resp.Snapshot != null)
+            // F-15：剪贴板操作在 UI 线程续体直接完成，不阻塞线程池线程
+            if (req.Action == "copyDiagnosticCard" && resp != null && resp.Ok && !string.IsNullOrEmpty(resp.Text))
+            {
+                try
                 {
-                    UpdateTrayAppearance(resp.Snapshot);
+                    Clipboard.SetText(resp.Text);
                 }
-                try { _webView.CoreWebView2.PostWebMessageAsJson(JsonHelper.Serialize(resp)); } catch { }
-            }, TaskScheduler.FromCurrentSynchronizationContext());
+                catch (Exception clipEx)
+                {
+                    AppLogger.Warn("写入系统剪贴板失败：" + clipEx.Message);
+                    resp.Ok = false;
+                    resp.Message = "已生成诊断卡，但写入剪贴板失败：" + clipEx.Message;
+                }
+            }
+
+            if (resp != null && resp.Snapshot != null)
+            {
+                UpdateTrayAppearance(resp.Snapshot);
+            }
+            try { _webView.CoreWebView2.PostWebMessageAsJson(JsonHelper.Serialize(resp)); } catch { }
         }
 
         private RpcResponse HandleRpc(RpcRequest req, string exePath)
@@ -483,6 +534,13 @@ namespace YeLink
                     cfg = _daemon.UpdateConfig(latest =>
                     {
                         string oldConn = latest.ConnectionName;
+                        bool editsCredential = p.Username != null || p.Password != null;
+                        if (editsCredential)
+                        {
+                            RpcLifecycleGuard.RequireCredentialTarget(p.CredentialConnectionName, oldConn);
+                            if (!string.IsNullOrWhiteSpace(p.ConnectionName))
+                                RpcLifecycleGuard.RequireCredentialTarget(p.CredentialConnectionName, p.ConnectionName.Trim());
+                        }
                         if (!string.IsNullOrWhiteSpace(p.ConnectionName))
                         {
                             latest.ConnectionName = p.ConnectionName.Trim();
@@ -507,7 +565,7 @@ namespace YeLink
                         if (p.ClearProxyClient.HasValue && p.ClearProxyClient.Value) latest.ProxyClientPath = "";
                         else if (p.ProxyClientPath != null) latest.ProxyClientPath = p.ProxyClientPath.Trim();
 
-                        if (p.Username != null || p.Password != null)
+                        if (editsCredential)
                         {
                             string u = (p.Username ?? "").Trim();
                             string pass = p.Password ?? "";
@@ -592,14 +650,12 @@ namespace YeLink
                     break;
 
                 case "clearCredential":
-                    CredentialService.DeleteForConnection(cfg.ConnectionName);
-                    _daemon.UpdateConfig(latest =>
+                    cfg = _daemon.UpdateConfig(latest =>
                     {
-                        if (string.Equals(latest.ConnectionName, cfg.ConnectionName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            latest.UseWindowsSavedCredential = false;
-                            latest.CredentialSourceEntry = "";
-                        }
+                        RpcLifecycleGuard.RequireCredentialTarget(p.CredentialConnectionName, latest.ConnectionName);
+                        CredentialService.DeleteForConnection(latest.ConnectionName);
+                        latest.UseWindowsSavedCredential = false;
+                        latest.CredentialSourceEntry = "";
                     });
                     msg = "已清除宽带「" + cfg.ConnectionName + "」在 YeLink 中保存的凭据。";
                     break;
@@ -611,7 +667,9 @@ namespace YeLink
                     break;
 
                 case "importSystemCredential":
-                    msg = _daemon.ImportWindowsSavedCredential(p.ConnectionName, out needPwdUser);
+                    if (!string.IsNullOrWhiteSpace(p.CredentialConnectionName))
+                        RpcLifecycleGuard.RequireCredentialTarget(p.CredentialConnectionName, cfg.ConnectionName);
+                    msg = _daemon.ImportWindowsSavedCredential(cfg.ConnectionName, out needPwdUser);
                     break;
 
                 case "createBroadband":
@@ -814,8 +872,8 @@ namespace YeLink
                     break;
 
                 case "setTheme":
-                    cfg = _daemon.UpdateConfig(latest => latest.Theme = (p.Theme == "dark") ? "dark" : "light");
-                    BeginInvoke(new Action(delegate { ApplyNativeTheme(cfg.Theme == "dark"); }));
+                    _daemon.UpdateConfig(latest => latest.Theme = (p.Theme == "dark") ? "dark" : "light");
+                    BeginInvoke(new Action(delegate { ApplyNativeTheme(_daemon.GetConfig().Theme == "dark"); }));
                     msg = "";
                     break;
 

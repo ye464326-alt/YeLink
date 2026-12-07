@@ -590,12 +590,15 @@ namespace YeLink
     {
         [DataMember(Name = "id")] public string Id { get; set; }
         [DataMember(Name = "action")] public string Action { get; set; }
+        [DataMember(Name = "operationId", EmitDefaultValue = false)] public string OperationId { get; set; }
         [DataMember(Name = "payload")] public RpcPayload Payload { get; set; }
     }
 
     [DataContract]
     public class RpcPayload
     {
+        [DataMember(Name = "operationId", EmitDefaultValue = false)] public string OperationId { get; set; }
+        [DataMember(Name = "credentialConnectionName", EmitDefaultValue = false)] public string CredentialConnectionName { get; set; }
         [DataMember(Name = "connectionName")] public string ConnectionName { get; set; }
         [DataMember(Name = "username")] public string Username { get; set; }
         [DataMember(Name = "password")] public string Password { get; set; }
@@ -628,6 +631,11 @@ namespace YeLink
     {
         [DataMember(Name = "backups", EmitDefaultValue = false)] public List<BackupEntryInfo> Backups { get; set; }
         [DataMember(Name = "id")] public string Id { get; set; }
+        [DataMember(Name = "operationId", EmitDefaultValue = false)] public string OperationId { get; set; }
+        [DataMember(Name = "outcome", EmitDefaultValue = false)] public string Outcome { get; set; }
+        [DataMember(Name = "operationStatus", EmitDefaultValue = false)] public string OperationStatus { get; set; }
+        [DataMember(Name = "blockingOperationId", EmitDefaultValue = false)] public string BlockingOperationId { get; set; }
+        [DataMember(Name = "blockingOperationAction", EmitDefaultValue = false)] public string BlockingOperationAction { get; set; }
         [DataMember(Name = "ok")] public bool Ok { get; set; }
         [DataMember(Name = "message")] public string Message { get; set; }
         [DataMember(Name = "snapshot")] public AppSnapshot Snapshot { get; set; }

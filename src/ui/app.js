@@ -11,7 +11,41 @@
   let onboardDismissed = false;
   try { onboardDismissed = localStorage.getItem("yelink_onboard_dismissed") === "1"; } catch (_) {}
   const controlLocks = new Map();
-  let pending = new Map();
+  const pending = new Map();
+  const operations = new Map();
+  const busyButtons = new Set();
+  const unavailableButtons = new WeakMap();
+  const operationStorageKey = "yelink_unconfirmed_operations";
+  const operationGroups = {
+    saveSettings: ["settings", "credential", "proxy"],
+    clearCredential: ["settings", "credential", "phonebook"],
+    importSystemCredential: ["settings", "credential", "phonebook"],
+    createBroadband: ["settings", "credential", "phonebook"],
+    deleteConnection: ["settings", "credential", "phonebook", "backup", "proxy"],
+    migrateToEnglish: ["settings", "credential", "phonebook", "backup", "proxy"],
+    restoreBackup: ["settings", "credential", "phonebook", "backup", "proxy"],
+    resetAppConfig: ["settings", "credential", "backup", "proxy", "reset"],
+    fixAutostartPath: ["settings"],
+    resetBoundAdapterToAuto: ["settings"],
+    pickProxyClient: ["settings"],
+    setTheme: ["settings"],
+    launchProxyAndSync: ["settings", "proxy"],
+    syncProxyNow: ["settings", "proxy"],
+    rescueDeadProxy: ["proxy", "backup"],
+    cleanMojibake: ["proxy", "backup"],
+    ensureDirectNow: ["proxy"],
+    createManualBackup: ["backup"],
+    dialNow: ["dial"],
+    switchPppoeNow: ["dial"],
+    resetAuthLockout: ["dial"],
+    toggleDaemonPause: ["dial"],
+    probeConnectivity: ["probe"],
+    createDesktopSyncShortcut: ["shortcut"]
+  };
+  let settingsQueue = Promise.resolve();
+  let pendingTheme = null;
+  let credentialEditor = null;
+  let createFormTrigger = null;
 
   function lockControl(id, until = Date.now() + 5000) {
     const lock = { until };
@@ -29,6 +63,8 @@
     const el = $(id);
     if (el) el.checked = !!val;
   }
+  const requestPrefix = isHost ? Array.from(crypto.getRandomValues(new Uint32Array(4)),
+    (word) => word.toString(16).padStart(8, "0")).join("") : "";
   let reqCounter = 0;
   let toastTimer = null;
   let formHydrated = false;
@@ -40,12 +76,14 @@
   const buttonArms = new WeakMap();
 
   const $ = (id) => document.getElementById(id);
+  const isOperationAction = (action) => Object.prototype.hasOwnProperty.call(operationGroups, action);
 
   function applySnapshotIfFresh(nextSnap) {
     if (!nextSnap) return false;
     const seq = typeof nextSnap.snapshotSeq === "number" ? nextSnap.snapshotSeq : 0;
     if (seq > 0 && seq < lastSnapshotSeq) return false;
     if (seq > 0) lastSnapshotSeq = seq;
+    if (snapshot && confirmationContext(snapshot) !== confirmationContext(nextSnap)) disarmAllButtons();
     snapshot = nextSnap;
     renderAll();
     return true;
@@ -60,23 +98,94 @@
     toastTimer = setTimeout(() => { el.className = "toast"; }, 3600);
   }
 
-  function callHost(action, payload) {
-    if (!isHost) {
-      return Promise.resolve(runPreviewAction(action, payload || {}));
+  function conflictingOperation(action) {
+    const groups = operationGroups[action] || [];
+    return Array.from(operations.values()).find((operation) => groups.some((group) => operationGroups[operation.action].includes(group)));
+  }
+
+  function persistOperations() {
+    const entries = Array.from(operations.values(), ({ operationId, action, theme, related }) => ({ operationId, action, theme, related }));
+    try { sessionStorage.setItem(operationStorageKey, JSON.stringify(entries)); } catch (_) {}
+    $("operation-notice").hidden = !Array.from(operations.values()).some((operation) => operation.unknown);
+  }
+
+  function trackOperation(operationId, action, options = {}) {
+    const operation = { operationId, action, ...options };
+    operation.final = new Promise((resolve) => { operation.finish = resolve; });
+    operations.set(operationId, operation);
+    persistOperations();
+    return operation;
+  }
+
+  function restoreOperations() {
+    let entries;
+    try { entries = JSON.parse(sessionStorage.getItem(operationStorageKey)); } catch (_) { return; }
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
+      const { operationId, action, theme, related } = entry || {};
+      if (typeof operationId !== "string" || !isOperationAction(action)) continue;
+      trackOperation(operationId, action, { theme, related, unknown: true, restored: true });
+      if (action === "setTheme" && (theme === "light" || theme === "dark")) pendingTheme = { theme, operationId };
     }
-    const id = "r" + (++reqCounter);
+    renderTheme();
+  }
+
+  function settleOperation(operation, resp) {
+    if (!operations.has(operation.operationId)) return;
+    if (!resp.blockingOperationId && (resp.outcome === "pending" || resp.outcome === "unknown")) {
+      operation.unknown = true;
+      persistOperations();
+      operation.reply?.({ ...resp, outcome: "unknown", operationId: operation.operationId });
+      return;
+    }
+    if (resp.blockingOperationId && !operations.has(resp.blockingOperationId)) {
+      const blockingAction = resp.blockingOperationAction;
+      const identified = isOperationAction(blockingAction);
+      trackOperation(resp.blockingOperationId, identified ? blockingAction : operation.action,
+        { unknown: true, restored: true, related: !identified });
+    }
+    operations.delete(operation.operationId);
+    if (operation.requestId) pending.delete(operation.requestId);
+    persistOperations();
+    if (pendingTheme?.operationId === operation.operationId) pendingTheme = null;
+    operation.reply?.(resp);
+    operation.finish(resp);
+    if (operation.restored) {
+      applyRpcResult(operation.related ? "" : operation.action, resp, false);
+      renderAll();
+    }
+  }
+
+  function callHost(action, payload = {}) {
+    if (!isHost) return Promise.resolve(runPreviewAction(action, payload));
+    if (conflictingOperation(action)) {
+      return Promise.resolve({ ok: false, outcome: "pending", message: "已有相关操作尚未确认，请刷新状态后继续。" });
+    }
+    const id = requestPrefix + "-" + (++reqCounter);
+    const operationId = isOperationAction(action) ? id : undefined;
+    const operation = operationId ? trackOperation(operationId, action, { requestId: id, theme: payload.theme }) : null;
+    if (operation && action === "setTheme" && pendingTheme) pendingTheme.operationId = operationId;
     return new Promise((resolve) => {
+      const reply = (resp) => { clearTimeout(timer); resolve(resp); };
       const timer = setTimeout(() => {
-        if (pending.has(id)) {
+        if (!operation) {
           pending.delete(id);
-          resolve({ ok: false, message: "后端响应超时，请点击右上角刷新状态后重试。" });
+          reply({ ok: false, outcome: "unknown", message: "后端响应超时，请刷新状态。" });
+          return;
         }
+        operation.unknown = true;
+        persistOperations();
+        reply({ ok: false, outcome: "unknown", operationId, message: "操作结果尚未确认，请核实状态后继续。" });
       }, 30000);
-      pending.set(id, (resp) => {
-        clearTimeout(timer);
-        resolve(resp);
-      });
-      window.chrome.webview.postMessage({ id, action, payload: payload || {} });
+      if (operation) operation.reply = reply;
+      pending.set(id, { operation, reply });
+      try {
+        window.chrome.webview.postMessage({ id, action, payload, operationId });
+      } catch (error) {
+        const failed = { ok: false, outcome: "failed", operationId, message: error.message };
+        if (operation) settleOperation(operation, failed);
+        else { pending.delete(id); reply(failed); }
+      }
     });
   }
 
@@ -84,42 +193,87 @@
     window.chrome.webview.addEventListener("message", (event) => {
       const resp = event.data;
       if (!resp) return;
-      if (resp.id === "push") applySnapshotIfFresh(resp.snapshot);
-      if (resp.id && pending.has(resp.id)) {
-        const resolver = pending.get(resp.id);
+      if (resp.id === "push") { applySnapshotIfFresh(resp.snapshot); return; }
+      const request = pending.get(resp.id);
+      if (request?.operation) {
+        if (!resp.operationId || resp.operationId === request.operation.operationId) settleOperation(request.operation, resp);
+      } else if (request) {
         pending.delete(resp.id);
-        resolver(resp);
+        request.reply(resp);
+      } else if (resp.operationId) {
+        const operation = operations.get(resp.operationId);
+        if (operation) settleOperation(operation, resp);
       }
     });
   }
 
+  let reconciling = null;
+  function reconcileOperations() {
+    if (reconciling) return reconciling;
+    const unresolved = Array.from(operations.values()).filter((operation) => operation.unknown);
+    if (!unresolved.length) return Promise.resolve();
+    reconciling = Promise.all(unresolved.map(async (operation) => {
+      const resp = await callHost("getOperationStatus", { operationId: operation.operationId });
+      if (resp.operationId && resp.operationId !== operation.operationId) return;
+      if (resp.outcome === "success" || resp.outcome === "failed") settleOperation(operation, resp);
+    })).finally(() => { reconciling = null; });
+    return reconciling;
+  }
+
+  function applyRpcResult(action, resp, userInitiated = true, btn) {
+    const fresh = !resp.snapshot || applySnapshotIfFresh(resp.snapshot);
+    if (fresh && Array.isArray(resp.backups)) updateBackups(resp.backups);
+    if (resp.ok && action === "resetAppConfig") {
+      onboardDismissed = false;
+      try { localStorage.removeItem("yelink_onboard_dismissed"); } catch (_) {}
+      if (snapshot) renderHome(snapshot);
+    }
+    if (resp.message && !(action === "dialNow" && dialCancelRequested)) showToast(resp.message, !resp.ok);
+    if (userInitiated && resp.ok && resp.needPasswordUser) {
+      const resultTarget = resp.snapshot?.config.connectionName;
+      if (resultTarget && isCurrentCredentialTarget(resultTarget) && !isControlLocked("sel-connection")) {
+        openCredentialEditor(resp.needPasswordUser, true, btn);
+      }
+    }
+  }
+
+  function setButtonUnavailable(btn, unavailable) {
+    unavailableButtons.set(btn, unavailable);
+    btn.disabled = unavailable || busyButtons.has(btn);
+  }
+
+  function setButtonBusy(btn, busy) {
+    if (!btn) return;
+    const unavailable = unavailableButtons.get(btn) ?? btn.disabled;
+    if (busy) busyButtons.add(btn);
+    else busyButtons.delete(btn);
+    if (busy) btn.setAttribute("aria-busy", "true");
+    else btn.removeAttribute("aria-busy");
+    setButtonUnavailable(btn, unavailable);
+  }
+
   async function invoke(action, payload, btn) {
-    if (btn) btn.disabled = true;
+    if (busyButtons.has(btn)) return { ok: false };
+    setButtonBusy(btn, true);
     try {
-      const resp = await callHost(action, payload);
-      if (resp.snapshot) {
-        applySnapshotIfFresh(resp.snapshot);
+      let resp = await callHost(action, payload);
+      if (resp.outcome === "unknown" && resp.operationId) {
+        showToast(resp.message, true);
+        const operation = operations.get(resp.operationId);
+        if (operation) resp = await operation.final;
       }
-      if (Array.isArray(resp.backups)) updateBackups(resp.backups);
-      if (resp.ok && action === "resetAppConfig") {
-        onboardDismissed = false;
-        try { localStorage.removeItem("yelink_onboard_dismissed"); } catch (_) {}
-        if (snapshot) renderHome(snapshot);
-      }
-      if (resp.message) showToast(resp.message, !resp.ok);
-      if (resp.ok && resp.needPasswordUser !== undefined && resp.needPasswordUser !== null && resp.needPasswordUser !== "") {
-        openCredentialEditor(resp.needPasswordUser, true);
-      }
+      applyRpcResult(action, resp, true, btn);
       return resp;
     } catch (error) {
       showToast(error.message || "操作失败，请重试。", true);
       return { ok: false };
     } finally {
-      if (btn) btn.disabled = false;
+      setButtonBusy(btn, false);
     }
   }
 
-  function switchTab(tabId) {
+  function switchTab(tabId, focusMode = "tab") {
+    if ($("view-" + tabId).hidden) disarmAllButtons();
     document.querySelectorAll(".seg-btn").forEach((el) => {
       const active = el.dataset.tab === tabId;
       el.classList.toggle("active", active);
@@ -127,12 +281,17 @@
       el.tabIndex = active ? 0 : -1;
     });
     document.querySelectorAll(".view").forEach((el) => {
-      el.classList.toggle("active", el.id === "view-" + tabId);
+      const active = el.id === "view-" + tabId;
+      el.classList.toggle("active", active);
+      el.hidden = !active;
     });
+    if (focusMode === "tab") $("tab-" + tabId).focus();
+    if (focusMode === "panel") $("view-" + tabId).focus();
   }
 
-  function openCredentialEditor(prefillUser, focusPassword) {
-    switchTab("settings");
+  function openCredentialEditor(prefillUser, focusPassword, trigger = document.activeElement) {
+    switchTab("settings", "none");
+    credentialEditor = { target: snapshot?.config.connectionName || "", trigger, invalidated: false };
     const f = $("dial-form");
     f.style.display = "block";
     $("btn-toggle-cred-edit").textContent = "收起";
@@ -140,14 +299,13 @@
     setPasswordVisible(false);
     if (prefillUser) $("inp-username").value = prefillUser;
     $("inp-password").value = "";
-    setTimeout(() => {
-      if (focusPassword && $("inp-username").value.trim()) $("inp-password").focus();
-      else $("inp-username").focus();
-    }, 60);
+    renderCredentialTarget();
+    if (focusPassword && $("inp-username").value.trim()) $("inp-password").focus();
+    else $("inp-username").focus();
   }
 
-  function applyTheme(theme) {
-    const dark = theme === "dark";
+  function renderTheme() {
+    const dark = (pendingTheme?.theme ?? snapshot?.config.theme) === "dark";
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
     $("btn-theme").setAttribute("aria-pressed", String(dark));
   }
@@ -160,12 +318,53 @@
   }
 
   function closeCredentialEditor() {
+    const trigger = credentialEditor?.trigger;
+    credentialEditor = null;
     $("dial-form").style.display = "none";
     $("inp-password").value = "";
     setPasswordVisible(false);
     const btn = $("btn-toggle-cred-edit");
     btn.textContent = "修改";
     btn.setAttribute("aria-expanded", "false");
+    restoreFormFocus(trigger, btn);
+  }
+
+  function restoreFormFocus(trigger, fallback) {
+    if (trigger?.isConnected && trigger !== document.body && !trigger.closest("#dial-form, #create-conn-form")) {
+      const panel = trigger.closest(".view");
+      if (panel?.hidden) switchTab(panel.id.slice(5), "none");
+      trigger.focus();
+      if (document.activeElement === trigger) return;
+    }
+    const fallbackPanel = fallback.closest(".view");
+    if (fallbackPanel?.hidden) switchTab(fallbackPanel.id.slice(5), "none");
+    fallback.focus();
+  }
+
+  function credentialTargetMessage() {
+    if (!credentialEditor) return "";
+    const current = snapshot?.config.connectionName || "";
+    if (!isCurrentCredentialTarget(credentialEditor.target)) credentialEditor.invalidated = true;
+    if (credentialEditor.invalidated || !credentialEditor.target) {
+      return "宽带连接已变更为 " + (current || "未配置") + "，请重新打开凭据编辑器。";
+    }
+    if (isControlLocked("sel-connection")) return "宽带连接切换尚未确认，请刷新状态或等待保存完成。";
+    return "";
+  }
+
+  function isCurrentCredentialTarget(target) {
+    return !!target && target.toLowerCase() === snapshot?.config.connectionName?.toLowerCase();
+  }
+
+  function renderCredentialTarget() {
+    const message = credentialTargetMessage();
+    $("credential-target").textContent = credentialEditor ? "目标宽带：" + (credentialEditor.target || "未配置") : "";
+    const status = $("credential-target-status");
+    if (status.textContent !== message) status.textContent = message;
+    status.hidden = !message;
+    setButtonUnavailable($("btn-save-settings"), !credentialEditor || !!message);
+    setButtonUnavailable($("btn-clear-cred"), !!message);
+    setButtonUnavailable($("btn-import-sys-cred"), isControlLocked("sel-connection") || !snapshot?.config.connectionName);
   }
 
   /**
@@ -174,10 +373,10 @@
    * 2. 选项集合未变化时保留下拉选项
    * 3. 后端绑定值缺失时显式渲染“已缺失/未插入”项，杜绝“显示值 ≠ 生效值”
    */
-  function syncSelectOptions(selectEl, options, desiredValue, missingLabelFn) {
+  function syncSelectOptions(selectEl, options, desiredValue, missingLabelFn, forceReconcile = false) {
     if (!selectEl) return;
     if (isControlLocked(selectEl.id)) return;
-    const isFocused = document.activeElement === selectEl;
+    const protectFocus = !forceReconcile && document.activeElement === selectEl;
     const list = options.slice();
     if (desiredValue && !list.some((o) => o.value === desiredValue)) {
       list.unshift({
@@ -186,7 +385,7 @@
       });
     }
     const sig = list.map((o) => o.value + "\u0001" + o.label).join("\u0002");
-    if (!isFocused && selectSignatures.get(selectEl) !== sig) {
+    if (!protectFocus && selectSignatures.get(selectEl) !== sig) {
       const prevVal = selectEl.value;
       selectEl.textContent = "";
       list.forEach((o) => {
@@ -201,16 +400,16 @@
       } else if (prevVal && list.some((o) => o.value === prevVal)) {
         selectEl.value = prevVal;
       }
-    } else if (!isFocused && desiredValue !== undefined && desiredValue !== null && selectEl.value !== desiredValue) {
+    } else if (!protectFocus && desiredValue !== undefined && desiredValue !== null && selectEl.value !== desiredValue) {
       selectEl.value = desiredValue;
     }
   }
 
-  function renderAll() {
+  function renderAll(reconcileSelects) {
     if (!snapshot) return;
     const s = snapshot;
     const cfg = s.config || {};
-    applyTheme(cfg.theme);
+    renderTheme();
     $("brand-version").textContent = "v" + s.version;
 
     const px = s.proxyDiag || {};
@@ -226,7 +425,7 @@
 
     renderHome(s);
     renderProxy(s);
-    renderSettings(s);
+    renderSettings(s, reconcileSelects);
   }
 
   function renderHome(s) {
@@ -263,7 +462,7 @@
 
     const connected = !!ras.connected && !ras.queryFailed;
     const isDialingNow = !!s.isDialing || dialInFlight;
-    if (ras.queryFailed) {
+    if (ras.queryFailed && !isDialingNow) {
       pill.className = "status-chip warn";
       $("home-status-badge").textContent = "RAS 状态不可读";
       $("home-headline").textContent = "系统拨号状态查询失败";
@@ -302,7 +501,7 @@
           : (s.hasCredential ? (s.credentialIndependent ? "独立凭据就绪" : "凭据待解耦") : "待配置账号"));
       $("home-subline").textContent = "目标连接：" + (cfg.connectionName || "未配置") + (s.currentConnectionExists ? "" : "（已缺失）") + "  ·  " + credShort;
     }
-    masterBtn.dataset.mode = isDialingNow ? "cancel" : connected ? "disconnect" : "dial";
+    masterBtn.dataset.mode = isDialingNow ? "cancel" : ras.queryFailed ? "unknown" : connected ? "disconnect" : "dial";
     masterBtn.classList.toggle("connected", connected && !isDialingNow);
     renderDialLabel();
     renderSessionStats(s, connected);
@@ -321,9 +520,10 @@
       ? "有线网卡在线"
       : (cfg.physicalAdapterName ? "已离线或已改名" : "等待网线就绪");
 
-    $("led-pppoe").className = "node-led " + (ras.connected ? "ok" : "error");
+    $("led-pppoe").className = "node-led " + (ras.queryFailed ? "warn" : connected ? "ok" : "error");
     $("node-pppoe-val").textContent = cfg.connectionName || "未设置";
-    $("node-pppoe-sub").textContent = ras.connected ? (ras.ipv4 || "已连接") : (!s.currentConnectionExists ? "连接已缺失" : ras.stateText);
+    $("node-pppoe-sub").textContent = ras.queryFailed ? "状态不可读" :
+      connected ? (ras.ipv4 || "已连接") : (!s.currentConnectionExists ? "连接已缺失" : ras.stateText);
 
     let thirdOk = false;
     if (deadProxy) {
@@ -342,8 +542,8 @@
       $("node-proxy-sub").textContent = px.isSynced ? "已同步" : "未同步到宽带";
     }
 
-    $("span-1").className = "cable-span " + (upPhys && ras.connected ? "ok" : upPhys ? "warn" : "error");
-    $("span-2").className = "cable-span " + (!ras.connected ? "error" : deadProxy ? "error" : thirdOk ? "ok" : "warn");
+    $("span-1").className = "cable-span " + (ras.queryFailed ? "warn" : upPhys && connected ? "ok" : upPhys ? "warn" : "error");
+    $("span-2").className = "cable-span " + (ras.queryFailed ? "warn" : !connected || deadProxy ? "error" : thirdOk ? "ok" : "warn");
 
     // Boot mode
     if (!isControlLocked("mode-oneshot") && !isControlLocked("mode-daemon")) renderBootMode(cfg.bootMode);
@@ -459,7 +659,7 @@
       showHomeAlert("warn", s.conflictingDialer, "", "");
     } else {
       $("home-alert").style.display = "none";
-      disarmButton($("home-alert-btn"));
+      setActionButton($("home-alert-btn"), "", "");
     }
   }
 
@@ -475,7 +675,7 @@
 
   function renderDialLabel() {
     const mode = $("btn-master-dial").dataset.mode;
-    const label = mode === "disconnect" ? "断开宽带" : mode === "cancel" ? "取消拨号" : "立即拨号";
+    const label = { disconnect: "断开宽带", cancel: "取消拨号", unknown: "重新检测状态", dial: "立即拨号" }[mode];
     $("master-btn-text").textContent = mode === "cancel" && dialInFlight
       ? label + " (" + Math.floor((Date.now() - dialStartedAt) / 1000) + "s)"
       : label;
@@ -532,14 +732,14 @@
     const cnList = (s.phonebookEntries || []).filter((e) => e.hasNonAscii && e.isPppoe !== false);
     if (cnList.length === 0) {
       syncSelectOptions(selSrc, [{ value: "", label: "无中文宽带" }], "");
-      $("btn-migrate").disabled = true;
+      setButtonUnavailable($("btn-migrate"), true);
     } else {
       syncSelectOptions(selSrc, cnList.map((e) => ({ value: e.name, label: e.name })), null);
-      $("btn-migrate").disabled = false;
+      setButtonUnavailable($("btn-migrate"), false);
     }
 
     $("backup-status").textContent = px.hasBackup ? ("备份 " + px.latestBackupTime) : "";
-    $("btn-restore-backup").disabled = !px.hasBackup;
+    setButtonUnavailable($("btn-restore-backup"), !px.hasBackup);
     const pbkBtn = $("btn-restore-pbk");
     const showSeparatePbk = !!px.hasPhonebookBackup;
     pbkBtn.style.display = showSeparatePbk ? "inline-block" : "none";
@@ -596,18 +796,17 @@
     }
   }
 
-  function renderSettings(s) {
+  function renderSettings(s, reconcileSelects = new Set()) {
     const cfg = s.config;
     const pppoeEntries = (s.phonebookEntries || []).filter((e) => e.isPppoe !== false);
 
     // 1. 宽带连接下拉框（防刷新打断 + 缺失显式标注）
-    const connOpts = pppoeEntries.length === 0
-      ? [{ value: cfg.connectionName || "Broadband", label: (cfg.connectionName || "Broadband") + "（待新建）" }]
-      : pppoeEntries.map((e) => ({
-          value: e.name,
-          label: `${e.name}（${e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文"}）`
-        }));
-    syncSelectOptions($("sel-connection"), connOpts, cfg.connectionName || "", (v) => `${v}（已缺失 · 请重选或新建）`);
+    const connOpts = pppoeEntries.map((e) => ({
+      value: e.name,
+      label: `${e.name}（${e.hasNonAscii ? "宽带 · 中文" : "宽带 · 英文"}）`
+    }));
+    syncSelectOptions($("sel-connection"), connOpts, cfg.connectionName || "", (v) => `${v}（已缺失 · 请重选或新建）`,
+      reconcileSelects.has("sel-connection"));
 
     // 2. 本机其他宽带连接防误删面板
     const otherEntries = pppoeEntries.filter((e) => e.name.toLowerCase() !== (cfg.connectionName || "").toLowerCase());
@@ -655,10 +854,11 @@
           delBtn.className = "g-danger-btn g-btn-xs";
           delBtn.type = "button";
           delBtn.setAttribute("data-del-conn", e.name || "");
+          delBtn.dataset.risk = "danger";
           delBtn.title = e.canSafeDelete
             ? "备份后从系统中安全删除此旧连接"
             : "当前宽带仍依赖此连接的密码，请先补输密码解耦";
-          delBtn.disabled = !e.canSafeDelete;
+          setButtonUnavailable(delBtn, !e.canSafeDelete);
           if (delBtn.disabled) disarmButton(delBtn);
           if (delBtn.dataset.armed !== "1") delBtn.textContent = "安全删除";
           item.appendChild(delBtn);
@@ -677,7 +877,8 @@
         label: `${a.name}（${a.status} · ${a.isWifi ? "无线" : "有线"}）`
       });
     });
-    syncSelectOptions($("sel-adapter"), adpOpts, cfg.physicalAdapterName || "", (v) => `${v}（已离线或已改名）`);
+    syncSelectOptions($("sel-adapter"), adpOpts, cfg.physicalAdapterName || "", (v) => `${v}（已离线或已改名）`,
+      reconcileSelects.has("sel-adapter"));
 
     $("btn-reset-adapter").hidden = !cfg.physicalAdapterName || !s.boundAdapterMissing;
 
@@ -686,6 +887,7 @@
       $("inp-username").value = s.savedUsername || "";
     }
     $("btn-clear-cred").style.display = s.hasCredential ? "inline-flex" : "none";
+    renderCredentialTarget();
 
     setCheckedSafe("chk-autodial", !!cfg.autoDialEnabled);
     setCheckedSafe("chk-skip-other", !!cfg.skipWhenOtherPhysicalInternet);
@@ -749,7 +951,7 @@
   function renderLogs() {
     const logs = filteredLogs();
     $("log-count").textContent = logs.length + " 条日志";
-    $("btn-copy-logs").disabled = logs.length === 0;
+    setButtonUnavailable($("btn-copy-logs"), logs.length === 0);
     const sig = JSON.stringify(logs);
     if (sig === lastLogsSig) return;
     lastLogsSig = sig;
@@ -779,6 +981,7 @@
     if (JSON.stringify(entries) === JSON.stringify(backups)) return;
     backups = entries;
     const list = $("backup-list");
+    list.querySelectorAll("[data-armed]").forEach(disarmButton);
     list.textContent = "";
     if (!entries.length) appendText(list, "div", "foot-meta", "暂无历史备份。");
     for (const item of entries) {
@@ -802,6 +1005,7 @@
       const restoreKind = item.restorablePhonebook ? "phonebook" : "latest";
       const btn = appendText(row, "button", "g-outline-btn", "还原此备份");
       btn.type = "button";
+      btn.dataset.risk = "danger";
       btn.disabled = !item.restorablePhonebook && !item.restorableLatest;
       btn.title = item.restorablePhonebook ? "还原此备份（含电话簿）" : "还原此备份的可用配置与代理数据";
       btn.addEventListener("click", () => armAndRun(btn, "再点确认还原", "再次点击将还原 " + item.displayTime + " 的备份。", () =>
@@ -855,14 +1059,17 @@
   });
 
   // Navigation & Global Events
-  function bindArrowNavigation(container, selector) {
+  function bindArrowNavigation(container, selector, radio = false) {
     container.addEventListener("keydown", (e) => {
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const direction = { ArrowLeft: -1, ArrowRight: 1, ...(radio ? { ArrowUp: -1, ArrowDown: 1 } : {}) }[e.key];
+      if (!direction && e.key !== "Home" && e.key !== "End") return;
       const buttons = Array.from(container.querySelectorAll(selector));
       const index = buttons.indexOf(e.target);
       if (index < 0) return;
       e.preventDefault();
-      const next = buttons[(index + buttons.length + (e.key === "ArrowRight" ? 1 : -1)) % buttons.length];
+      const nextIndex = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 :
+        (index + buttons.length + direction) % buttons.length;
+      const next = buttons[nextIndex];
       next.click();
       next.focus();
     });
@@ -871,30 +1078,38 @@
   const tablist = document.querySelector(".seg-nav");
   tablist.querySelectorAll(".seg-btn").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
   bindArrowNavigation(tablist, ".seg-btn");
-  bindArrowNavigation(document.querySelector("[role=radiogroup]"), ".mode-tile");
-  $("btn-goto-proxy").addEventListener("click", () => switchTab("proxy"));
-  $("btn-refresh").addEventListener("click", (e) => invoke("getSnapshot", {}, e.currentTarget));
-  $("btn-theme").addEventListener("click", () => {
+  bindArrowNavigation(document.querySelector("[role=radiogroup]"), ".mode-tile", true);
+  $("btn-goto-proxy").addEventListener("click", () => switchTab("proxy", "panel"));
+  function refreshStatus(btn) {
+    return Promise.all([invoke("getSnapshot", {}, btn), reconcileOperations()]);
+  }
+  $("btn-refresh").addEventListener("click", (e) => refreshStatus(e.currentTarget));
+  $("btn-theme").addEventListener("click", async (e) => {
+    if (pendingTheme) return;
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    applyTheme(next);
-    invoke("setTheme", { theme: next });
+    pendingTheme = { theme: next, operationId: null };
+    renderTheme();
+    try { await invoke("setTheme", { theme: next }, e.currentTarget); }
+    finally { pendingTheme = null; renderTheme(); }
   });
 
   // Onboarding clicks
   $("step-1").addEventListener("click", () => {
-    switchTab("settings");
+    const trigger = $("step-1");
+    switchTab("settings", "none");
     if (!(snapshot?.phonebookEntries || []).some((entry) => entry.isPppoe !== false)) {
-      setCreateFormOpen(true);
+      setCreateFormOpen(true, trigger);
     } else {
       const select = $("sel-connection");
       select.focus({ preventScroll: true });
       select.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   });
-  $("step-2").addEventListener("click", () => {
-    if ($("step-2").classList.contains("done")) return;
-    if (snapshot && snapshot.windowsHasSavedCred) invoke("importSystemCredential", {});
-    else openCredentialEditor(snapshot ? snapshot.savedUsername : "", false);
+  $("step-2").addEventListener("click", (e) => {
+    const trigger = e.currentTarget;
+    if (trigger.classList.contains("done")) return;
+    if (snapshot && snapshot.windowsHasSavedCred) importCurrentCredential(trigger);
+    else openCredentialEditor(snapshot ? snapshot.savedUsername : "", false, trigger);
   });
   $("step-3").addEventListener("click", () => {
     if ($("step-3").classList.contains("done")) return;
@@ -912,23 +1127,20 @@
   $("btn-master-dial").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const mode = btn.dataset.mode;
+    if (mode === "unknown") { await invoke("getSnapshot"); return; }
     if (mode === "disconnect" || mode === "cancel") {
       if (mode === "cancel" && dialInFlight) dialCancelRequested = true;
       await invoke("disconnectNow", {}, btn);
       return;
     }
-    if (!snapshot || dialInFlight) return;
+    if (!snapshot || dialInFlight || mode !== "dial") return;
     dialCancelRequested = false;
     dialInFlight = true;
     dialStartedAt = Date.now();
     renderHome(snapshot);
     const timer = setInterval(renderDialLabel, 1000);
     try {
-      const resp = await callHost("dialNow");
-      if (resp.snapshot) applySnapshotIfFresh(resp.snapshot);
-      if (resp.message && !dialCancelRequested) showToast(resp.message, !resp.ok);
-    } catch (error) {
-      if (!dialCancelRequested) showToast(error.message || "拨号失败，请重试。", true);
+      await invoke("dialNow");
     } finally {
       clearInterval(timer);
       dialInFlight = false;
@@ -967,16 +1179,30 @@
     }
   }
 
-  async function saveLockedSettings(ids, payload) {
+  function saveLockedSettings(ids, payload, btn, editor) {
+    if (busyButtons.has(btn)) return Promise.resolve({ ok: false });
     const locks = ids.map((id) => lockControl(id, Infinity));
-    try {
-      return await invoke("saveSettings", payload);
-    } finally {
-      ids.forEach((id, index) => {
-        if (controlLocks.get(id) === locks[index]) controlLocks.delete(id);
-      });
-      renderAll();
-    }
+    setButtonBusy(btn, true);
+    renderCredentialTarget();
+    const save = settingsQueue.then(async () => {
+      try {
+        let blocker;
+        while ((blocker = conflictingOperation("saveSettings"))) await blocker.final;
+        if (editor && (editor !== credentialEditor || credentialTargetMessage())) return { ok: false };
+        return await invoke("saveSettings", payload);
+      } finally {
+        const reconcileSelects = new Set();
+        ids.forEach((id, index) => {
+          if (controlLocks.get(id) !== locks[index]) return;
+          controlLocks.delete(id);
+          reconcileSelects.add(id);
+        });
+        setButtonBusy(btn, false);
+        renderAll(reconcileSelects);
+      }
+    });
+    settingsQueue = save.catch((error) => showToast(error.message || "保存失败。", true));
+    return save;
   }
 
   $("mode-oneshot").addEventListener("click", () => saveBootFromHome("oneshot", undefined));
@@ -994,8 +1220,42 @@
     btn.textContent = arm.original;
   }
 
+  function disarmAllButtons(exceptBtn) {
+    document.querySelectorAll('button[data-armed="1"]').forEach((btn) => {
+      if (btn !== exceptBtn) disarmButton(btn);
+    });
+  }
+
+  function confirmationContext(s) {
+    const cfg = s.config;
+    const proxy = s.proxyDiag;
+    return JSON.stringify([
+      cfg.connectionName, cfg.directProbeUrl, cfg.proxyProbeUrl, s.rasStatus.activeOtherPppoe,
+      proxy.latestBackupTime, proxy.latestPhonebookBackupTime, proxy.hasBackup, proxy.hasPhonebookBackup,
+      proxy.systemProxyServer, proxy.systemAutoConfigUrl, proxy.mojibakeEntries, proxy.orphanNonAsciiEntries,
+      s.hasCredential, s.phonebookEntries?.map((entry) => [entry.name, entry.canSafeDelete])
+    ]);
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target.closest("button")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    if (e.key === "Escape") disarmAllButtons();
+  }, true);
+  document.addEventListener("focusout", (e) => {
+    const button = e.target.closest('button[data-armed="1"]');
+    if (button) disarmButton(button);
+  });
+  for (const id of ["sel-migrate-src", "inp-migrate-dst"]) {
+    $(id).addEventListener("input", () => disarmButton($("btn-migrate")));
+    $(id).addEventListener("change", () => disarmButton($("btn-migrate")));
+  }
+
   function armButton(btn, armedLabel, timeoutMs = 5000, intent = armedLabel) {
     const current = buttonArms.get(btn);
+    disarmAllButtons(btn);
     disarmButton(btn);
     if (current?.intent === intent) return true;
     const original = btn.textContent;
@@ -1008,6 +1268,8 @@
   function setActionButton(btn, action, label) {
     if (btn.dataset.action !== action) disarmButton(btn);
     btn.dataset.action = action;
+    if (["rescueDeadProxy", "cleanMojibake", "migrateToEnglish", "switchPppoeNow"].includes(action)) btn.dataset.risk = "danger";
+    else delete btn.dataset.risk;
     if (btn.dataset.armed !== "1") {
       if (btn.textContent !== label) btn.textContent = label;
     }
@@ -1020,15 +1282,16 @@
 
   function handleDynamicAction(act, btn) {
     if (!act) return;
-    if (act === "gotoSettings") { switchTab("settings"); return; }
-    if (act === "openCredEditor") { openCredentialEditor(snapshot ? snapshot.savedUsername : "", true); return; }
+    if (act === "gotoSettings") { switchTab("settings", "panel"); return; }
+    if (act === "openCredEditor") { openCredentialEditor(snapshot ? snapshot.savedUsername : "", true, btn); return; }
     if (act === "probeFromHome") {
-      switchTab("proxy");
+      switchTab("proxy", "none");
       const probe = $("btn-probe-net");
       probe.focus();
       if (!probe.disabled) armProbe(probe);
       return;
     }
+    if (act === "importSystemCredential") { importCurrentCredential(btn); return; }
     if (act === "switchPppoeNow") {
       const oldName = (snapshot && snapshot.rasStatus && snapshot.rasStatus.activeOtherPppoe) || "当前旧宽带";
       armAndRun(btn, "再点确认切换", "再次点击将先断开「" + oldName + "」，再切换到当前宽带。", () => invoke(act, {}, btn), JSON.stringify([oldName, snapshot?.config.connectionName]));
@@ -1069,8 +1332,9 @@
 
   $("btn-clean-mojibake").addEventListener("click", (e) => confirmCleanMojibake(e.currentTarget));
   function confirmLatestRestore(btn, restoreKind, backupTime) {
+    if (!backupTime) return;
     armAndRun(btn, "再点确认回滚", "再次点击将还原最近一次可用备份。", () =>
-      invoke("restoreBackup", { restoreKind }, btn), backupTime);
+      invoke("restoreBackup", { backupId: backupTime, restoreKind }, btn), backupTime);
   }
   $("btn-restore-backup").addEventListener("click", (e) =>
     confirmLatestRestore(e.currentTarget, "latest", snapshot?.proxyDiag.latestBackupTime));
@@ -1133,18 +1397,21 @@
   });
 
   // 自定义名称新建宽带
-  function setCreateFormOpen(open) {
+  function setCreateFormOpen(open, trigger = $("btn-create-broadband")) {
     $("create-conn-form").style.display = open ? "block" : "none";
     $("btn-create-broadband").setAttribute("aria-expanded", String(open));
     if (open) {
+      createFormTrigger = trigger;
       $("inp-new-conn").focus();
       $("inp-new-conn").select();
+    } else {
+      restoreFormFocus(createFormTrigger, $("btn-create-broadband"));
+      createFormTrigger = null;
     }
   }
   $("btn-create-broadband").addEventListener("click", () => setCreateFormOpen($("create-conn-form").style.display === "none"));
   $("btn-cancel-create").addEventListener("click", () => {
     setCreateFormOpen(false);
-    $("btn-create-broadband").focus();
   });
   $("create-conn-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1163,31 +1430,41 @@
     const name = btn.getAttribute("data-del-conn");
     if (!name) return;
     armAndRun(btn, "再点确认删除", "再次点击将备份后删除旧宽带「" + name + "」。", () =>
-      invoke("deleteConnection", { connectionName: name }, btn));
+      invoke("deleteConnection", { connectionName: name }, btn), name);
   });
 
-  $("btn-import-sys-cred").addEventListener("click", async (e) => {
-    const resp = await invoke("importSystemCredential", { connectionName: $("sel-connection").value }, e.currentTarget);
-    if (resp && resp.ok && resp.snapshot && !resp.needPasswordUser) {
-      $("inp-username").value = resp.snapshot.savedUsername || "";
+  async function importCurrentCredential(btn) {
+    const target = snapshot?.config.connectionName;
+    const editor = credentialEditor;
+    if (!target || isControlLocked("sel-connection")) {
+      showToast("请等待宽带连接确认后再读取凭据。", true);
+      return;
+    }
+    const resp = await invoke("importSystemCredential", { credentialConnectionName: target }, btn);
+    if (resp.ok && !resp.needPasswordUser && editor === credentialEditor && isCurrentCredentialTarget(target)) {
+      $("inp-username").value = snapshot.savedUsername || "";
       $("inp-password").value = "";
     }
-  });
+  }
+  $("btn-import-sys-cred").addEventListener("click", (e) => importCurrentCredential(e.currentTarget));
   $("btn-clear-cred").addEventListener("click", (e) => {
     const btn = e.currentTarget;
+    const editor = credentialEditor;
+    const target = snapshot?.config.connectionName;
+    if (!target || credentialTargetMessage()) return;
     armAndRun(btn, "再点确认清除", "再次点击将清除 YeLink 已保存的凭据。", async () => {
-      const resp = await invoke("clearCredential", {}, btn);
-      if (resp.ok) {
+      const resp = await invoke("clearCredential", { credentialConnectionName: target }, btn);
+      if (resp.ok && editor === credentialEditor && isCurrentCredentialTarget(target)) {
         $("inp-username").value = "";
         $("inp-password").value = "";
         setPasswordVisible(false);
       }
-    });
+    }, target);
   });
 
   $("btn-desktop-shortcut").addEventListener("click", (e) => invoke("createDesktopSyncShortcut", {}, e.currentTarget));
   $("btn-pick-proxy-app").addEventListener("click", (e) => invoke("pickProxyClient", {}, e.currentTarget));
-  $("btn-clear-proxy-app").addEventListener("click", (e) => invoke("saveSettings", { clearProxyClient: true }, e.currentTarget));
+  $("btn-clear-proxy-app").addEventListener("click", (e) => saveLockedSettings([], { clearProxyClient: true }, e.currentTarget));
   $("btn-open-win-dial").addEventListener("click", () => invoke("openDialSettings"));
   $("btn-open-folder").addEventListener("click", () => invoke("openDataFolder"));
   $("btn-reset-config").addEventListener("click", (e) => {
@@ -1208,11 +1485,9 @@
     if (!inCreate && $("dial-form").style.display !== "none") {
       e.preventDefault();
       closeCredentialEditor();
-      $("btn-toggle-cred-edit").focus();
     } else if ($("create-conn-form").style.display !== "none") {
       e.preventDefault();
       setCreateFormOpen(false);
-      $("btn-create-broadband").focus();
     }
   });
 
@@ -1233,6 +1508,7 @@
   for (const [id, field] of Object.entries(settingsFields)) {
     const control = $(id);
     control.addEventListener("change", () => {
+      if (id === "sel-connection") disarmAllButtons();
       if (id === "chk-quiet-hours") $("quiet-controls").hidden = !control.checked;
       let value = control.type === "checkbox" ? control.checked : control.value;
       if (control.type === "time" && !control.value) {
@@ -1257,15 +1533,15 @@
 
   $("dial-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const editor = credentialEditor;
+    if (!editor || credentialTargetMessage()) return;
     setPasswordVisible(false);
-    const resp = await invoke("saveSettings", {
+    const resp = await saveLockedSettings([], {
+      credentialConnectionName: editor.target,
       username: $("inp-username").value.trim(),
       password: $("inp-password").value
-    }, $("btn-save-settings"));
-    if (resp.ok) {
-      closeCredentialEditor();
-      $("btn-toggle-cred-edit").focus();
-    }
+    }, $("btn-save-settings"), editor);
+    if (resp.ok && credentialEditor === editor) closeCredentialEditor();
   });
 
   function runPreviewAction(action, payload) {
@@ -1300,6 +1576,7 @@
         }
         delete patch.username;
         delete patch.password;
+        delete patch.credentialConnectionName;
         Object.assign(s.config, patch);
         if ("autostartEnabled" in patch) s.autostartInstalled = patch.autostartEnabled;
         break;
@@ -1447,7 +1724,8 @@
   }
 
   if (isHost) {
-    invoke("getSnapshot");
+    restoreOperations();
+    refreshStatus();
   } else {
     previewState = getPreviewSnapshot();
     snapshot = previewState;

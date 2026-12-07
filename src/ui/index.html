@@ -37,6 +37,7 @@
 
     <main class="stage">
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
+      <div id="operation-notice" class="operation-notice" role="status" hidden>有操作尚未确认。请点击右上角刷新状态。</div>
 
       <!-- Home -->
       <section class="view active" id="view-home" role="tabpanel" aria-labelledby="tab-home" tabindex="0">
@@ -167,7 +168,7 @@
       </section>
 
       <!-- Proxy repair -->
-      <section class="view" id="view-proxy" role="tabpanel" aria-labelledby="tab-proxy" tabindex="0">
+      <section class="view" id="view-proxy" role="tabpanel" aria-labelledby="tab-proxy" tabindex="0" hidden>
         <div class="canvas-col">
           <!-- Symmetrical Dual-Meter Card -->
           <div class="sheet meter-card">
@@ -196,13 +197,13 @@
               <select id="sel-migrate-src" aria-label="迁移来源宽带" class="g-select g-select-sm"></select>
               <span class="arrow-sep" aria-hidden="true">→</span>
               <input id="inp-migrate-dst" aria-label="迁移目标宽带名称" class="g-pill-input num" type="text" value="Broadband" />
-              <button class="g-tonal-btn" id="btn-migrate" type="button">备份迁移</button>
+              <button class="g-tonal-btn" id="btn-migrate" data-risk="danger" type="button">备份迁移</button>
             </div>
 
             <div class="util-actions">
               <button class="g-outline-btn" id="btn-probe-net" type="button" title="确认后访问配置中的探测地址">测出口</button>
               <button class="g-outline-btn" id="btn-copy-diag" type="button">复制诊断卡</button>
-              <button class="g-danger-btn" id="btn-rescue-proxy" type="button">死代理救网</button>
+              <button class="g-danger-btn" id="btn-rescue-proxy" data-risk="danger" type="button">死代理救网</button>
             </div>
           </div>
 
@@ -220,9 +221,9 @@
               <div class="inline-tools">
                 <span class="foot-meta num" id="backup-status"></span>
                 <button class="g-tonal-btn" id="btn-create-backup" type="button">立即备份</button>
-                <button class="text-btn" id="btn-clean-mojibake" type="button">清理乱码</button>
-                <button class="text-btn" id="btn-restore-pbk" type="button" style="display:none;">回滚迁移备份</button>
-                <button class="text-btn" id="btn-restore-backup" type="button">回滚备份</button>
+                <button class="text-btn" id="btn-clean-mojibake" data-risk="danger" type="button">清理乱码</button>
+                <button class="text-btn" id="btn-restore-pbk" data-risk="danger" type="button" style="display:none;">回滚迁移备份</button>
+                <button class="text-btn" id="btn-restore-backup" data-risk="danger" type="button">回滚备份</button>
               </div>
             </div>
             <details class="backup-history" id="backup-history">
@@ -247,7 +248,7 @@
       </section>
 
       <!-- Settings -->
-      <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+      <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0" hidden>
         <div class="g-settings">
           <div class="g-section-label">宽带与账号</div>
           <div class="g-card">
@@ -293,12 +294,14 @@
             </div>
 
             <form class="g-cred-editor" id="dial-form" style="display:none;">
+              <div class="foot-meta" id="credential-target"></div>
+              <div class="foot-meta" id="credential-target-status" role="status" hidden></div>
               <div class="g-cred-inputs">
                 <input id="inp-username" aria-label="宽带账号" class="g-pill-input g-pill-full num" type="text" autocomplete="off" placeholder="宽带账号" />
                 <input id="inp-password" aria-label="宽带密码" class="g-pill-input g-pill-full" type="password" autocomplete="off" placeholder="宽带密码（独立加密保存）" />
                 <button class="g-outline-btn" id="btn-toggle-password" type="button" aria-label="显示或隐藏密码" aria-pressed="false">显示</button>
                 <button class="g-filled-btn" type="submit" id="btn-save-settings">保存</button>
-                <button class="g-danger-btn" type="button" id="btn-clear-cred" style="display:none;">清除</button>
+                <button class="g-danger-btn" type="button" id="btn-clear-cred" data-risk="danger" style="display:none;">清除</button>
               </div>
               <div class="g-cred-tip" id="cred-edit-tip">保存后会同时写入本机 DPAPI 加密库与当前宽带，与旧中文连接彻底解耦。</div>
             </form>
@@ -451,7 +454,7 @@
                 <div class="g-row g-row-actions">
                   <button class="g-outline-btn" id="btn-open-win-dial" type="button">系统拨号设置</button>
                   <button class="g-outline-btn" id="btn-open-folder" type="button">数据与备份目录</button>
-                  <button class="g-outline-btn" id="btn-reset-config" type="button">重置软件配置</button>
+                  <button class="g-outline-btn" id="btn-reset-config" data-risk="danger" type="button">重置软件配置</button>
                   <button class="g-danger-btn" id="btn-quit-app" type="button">彻底退出</button>
                 </div>
               </div>
