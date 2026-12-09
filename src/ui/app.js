@@ -1638,7 +1638,7 @@
 
   function getPreviewSnapshot() {
     return {
-      version: "1.8.0",
+      version: "1.9.0",
       config: {
         connectionName: "Broadband",
         autoDialEnabled: true,
@@ -1716,19 +1716,86 @@
           hasConfig: true, hasProxy: true, hasPhonebook: true, restorableLatest: true, restorablePhonebook: true, sizeBytes: 18400 }
       ],
       logs: [
-        { time: "16:00:12", level: "INFO", message: "YeLink v1.8.0 启动，检测到 Broadband 已在线。" },
+        { time: "16:00:12", level: "INFO", message: "YeLink v1.9.0 启动，检测到 Broadband 已在线。" },
         { time: "14:36:10", level: "WARN", message: "检测到宽带掉线，准备重新连接。" },
         { time: "14:36:02", level: "ERROR", message: "拨号认证失败（691），已进入重试冷却。" }
       ]
     };
   }
 
+  // Material You Accent Swatch Switcher (pure frontend preference, persisted locally)
+  const validAccents = ["sky", "amber", "mint", "violet"];
+  function applyAccent(accent) {
+    const next = validAccents.includes(accent) ? accent : "sky";
+    document.documentElement.setAttribute("data-accent", next);
+    document.querySelectorAll("[data-accent-pick]").forEach((btn) => {
+      const active = btn.dataset.accentPick === next;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    try { localStorage.setItem("yelink_accent", next); } catch (_) {}
+  }
+  document.querySelectorAll("[data-accent-pick]").forEach((btn) => {
+    btn.addEventListener("click", () => applyAccent(btn.dataset.accentPick));
+  });
+  let savedAccent = "sky";
+  try { savedAccent = localStorage.getItem("yelink_accent") || "sky"; } catch (_) {}
+  applyAccent(savedAccent);
+
   if (isHost) {
     restoreOperations();
     refreshStatus();
   } else {
     previewState = getPreviewSnapshot();
+    const previewQuery = new URLSearchParams(location.search);
+    if (previewQuery.get("theme") === "dark" || previewQuery.get("theme") === "light") {
+      previewState.config.theme = previewQuery.get("theme");
+    }
+    if (previewQuery.get("accent")) applyAccent(previewQuery.get("accent"));
+    if (previewQuery.get("state") === "disconnected") {
+      previewState.rasStatus.connected = false;
+      previewState.rasStatus.ipv4 = "";
+      previewState.rasStatus.stateText = "未连接";
+      previewState.daemonState = "等待拨号";
+    }
+    if (previewQuery.get("quiet") === "1") {
+      previewState.config.quietHoursEnabled = true;
+    }
     snapshot = previewState;
     renderAll();
+    const initTab = previewQuery.get("tab");
+    if (initTab === "proxy" || initTab === "settings") switchTab(initTab, "none");
   }
+  // Material 3 Expressive Button Ripple & Micro-Motion Feedback
+  const rippleSelector = ".g-filled-btn, .g-tonal-btn, .g-outline-btn, .g-danger-btn, .seg-btn, .mode-tile, .tool-btn";
+  document.addEventListener("pointerdown", (e) => {
+    const btn = e.target.closest(rippleSelector);
+    if (!btn || btn.disabled) return;
+    const rect = btn.getBoundingClientRect();
+    const size = Math.max(rect.width, rect.height, 24);
+    const wave = document.createElement("span");
+    wave.className = "m3-ripple";
+    wave.setAttribute("aria-hidden", "true");
+    wave.style.width = size + "px";
+    wave.style.height = size + "px";
+    wave.style.left = (e.clientX - rect.left - size / 2) + "px";
+    wave.style.top = (e.clientY - rect.top - size / 2) + "px";
+    btn.appendChild(wave);
+    const cleanup = () => wave.remove();
+    wave.addEventListener("animationend", cleanup, { once: true });
+    setTimeout(cleanup, 460);
+  });
+
+  function pulseClass(el, cls, ms) {
+    if (!el) return;
+    el.classList.remove(cls);
+    void el.offsetWidth;
+    el.classList.add(cls);
+    setTimeout(() => el.classList.remove(cls), ms);
+  }
+  $("btn-master-dial")?.addEventListener("click", () => pulseClass($("btn-master-dial"), "is-kicking", 480));
+  $("btn-refresh")?.addEventListener("click", () => pulseClass($("btn-refresh"), "is-spinning", 540));
+  $("btn-theme")?.addEventListener("click", () => pulseClass($("btn-theme"), "is-popping", 380));
+
+  requestAnimationFrame(() => requestAnimationFrame(() => { document.documentElement.dataset.ready = "1"; }));
 })();

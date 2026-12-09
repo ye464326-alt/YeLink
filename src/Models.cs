@@ -12,7 +12,7 @@ namespace YeLink
     public static class AppMeta
     {
         public const string AppName = "YeLink";
-        public const string Version = "1.8.0";
+        public const string Version = "1.9.0";
         public const string TaskName = "YeLink-AutoDial";
         public const string SingleInstanceMutex = "Local\\YeLink_App_Mutex_v1";
         public const string IoBusyMutex = "Local\\YeLink_IoBusy_Mutex_v1";

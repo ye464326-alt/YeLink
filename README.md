@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v1.8.0-32ade6?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-v1.9.0-32ade6?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" />
   <img alt="Zero SDK" src="https://img.shields.io/badge/build-.NET%20Framework%204%20%7C%20WebView2-1e293b?style=flat-square" />
@@ -56,14 +56,14 @@
 
 ---
 
-## 核心功能（v1.8.0）
+## 核心功能（v1.9.0）
 
-### v1.8.0 新增与改进
+### v1.9.0 新增与改进
 
-- 重构界面布局。导航居中悬浮，主页以信号条显示连接状态，控制项和设置项按整行排列。保留原有功能和键盘操作。
-- 状态灯、信号条、开启的开关与托盘在线圆点统一使用浅蓝色，适配浅色和深色主题。
-- 重绘应用图标，提供 `assets/yelink.svg`、`assets/yelink_512.png` 和 7 档尺寸的 `assets/yelink.ico`。
-- 拨号、凭据隔离、代理同步和备份恢复沿用 v1.7.0 的实现，默认保持本地宽带直连。
+- 重构前端布局为左侧导航栏与分组卡片结构：主页提供连接状态与启停主按钮、联网出口诊断卡、开机模式与自启控制条及三节点链路视图，代理修护与设置页统一卡片排版。
+- 左侧栏底部新增 4 组本地保存的主题色切换与浅色/深色切换，并为全部按钮、导航项、开关和启停主按钮加入点击按压与波纹交互反馈（兼容系统减少动态效果设置）。
+- 修复设置页夜间静默时间输入框文字裁切与 `[hidden]` 元素显隐边界；合入设置写入串行化、表单防误覆盖、RAS 异常态状态指示与 RPC 操作生命周期状态同步修复。
+- 拨号、凭据隔离、代理同步与备份恢复核心逻辑不变，默认保持本地宽带直连。
 
 ### 日常使用与诊断
 
@@ -98,7 +98,7 @@
 ## 快速上手
 
 ### 1. 下载便携包
-前往右侧 **Releases** 页面下载最新版 `YeLink-v1.8.0-win64.zip`，解压到固定文件夹，双击 `YeLink.exe` 运行。
+前往右侧 **Releases** 页面下载最新版 `YeLink-v1.9.0-win64.zip`，解压到固定文件夹，双击 `YeLink.exe` 运行。
 
 > 开源软件未购买商业代码签名，Windows SmartScreen 首次弹窗时点「更多信息 → 仍要运行」即可，也可以按文末方法在本地自行编译。
 
